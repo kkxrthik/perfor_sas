@@ -1,0 +1,235 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"github.com/google/uuid"
+
+	"github.com/kkxrthik/perfor_sas/backend/internal/config"
+	"github.com/kkxrthik/perfor_sas/backend/internal/models"
+	"github.com/kkxrthik/perfor_sas/backend/internal/repository"
+)
+
+var (
+	// ErrTestJobNotFound indicates the requested test job does not exist.
+	ErrTestJobNotFound = errors.New("test job not found")
+	// ErrInvalidJobTransition indicates an illegal job state transition.
+	ErrInvalidJobTransition = errors.New("invalid job state transition")
+	// ErrConcurrencyLimitExceeded indicates the user's active job quota has been reached.
+	ErrConcurrencyLimitExceeded = errors.New("active job concurrency limit exceeded")
+)
+
+// TestJobService manages test job submission, queueing, ownership, cancellation, and safe worker claiming.
+type TestJobService struct {
+	jobRepo       repository.TestJobRepository
+	appRepo       repository.ApplicationRepository
+	configService *TestConfigService
+	limits        config.TestLimitsConfig
+}
+
+// NewTestJobService constructs a TestJobService.
+func NewTestJobService(
+	jobRepo repository.TestJobRepository,
+	appRepo repository.ApplicationRepository,
+	configService *TestConfigService,
+	limits config.TestLimitsConfig,
+) *TestJobService {
+	return &TestJobService{
+		jobRepo:       jobRepo,
+		appRepo:       appRepo,
+		configService: configService,
+		limits:        limits,
+	}
+}
+
+// Limits returns the platform limits enforced by the underlying configuration service.
+func (s *TestJobService) Limits() models.TestPlatformLimits {
+	if s.configService != nil {
+		return s.configService.Limits()
+	}
+	return models.TestPlatformLimits{
+		MaxVirtualUsers:          s.limits.MaxVirtualUsers,
+		MaxTestDurationSeconds:   s.limits.MaxTestDurationSeconds,
+		MaxRequestTimeoutSeconds: s.limits.MaxRequestTimeoutSeconds,
+		MaxRequestSizeBytes:      s.limits.MaxRequestSizeBytes,
+	}
+}
+
+// SubmitTest validates the configuration, enforces ownership and concurrency limits, and enqueues a QUEUED job.
+func (s *TestJobService) SubmitTest(ctx context.Context, userID string, req models.SubmitTestRequest) (models.TestJob, error) {
+	if s.jobRepo == nil || s.configService == nil {
+		return models.TestJob{}, ErrServiceUnavailable
+	}
+	if err := validateUUID(userID, "user_id"); err != nil {
+		return models.TestJob{}, err
+	}
+
+	var endpointIDPtr *string
+	cleanEndpointID := strings.TrimSpace(req.EndpointID)
+	if cleanEndpointID != "" {
+		if err := validateUUID(cleanEndpointID, "endpoint_id"); err != nil {
+			return models.TestJob{}, err
+		}
+		if s.appRepo == nil {
+			return models.TestJob{}, ErrServiceUnavailable
+		}
+		ep, ownerUserID, err := s.appRepo.GetEndpointWithOwner(ctx, cleanEndpointID)
+		if err != nil {
+			if errors.Is(err, repository.ErrEndpointNotFound) {
+				return models.TestJob{}, ErrEndpointNotFound
+			}
+			return models.TestJob{}, err
+		}
+		if ownerUserID != userID {
+			return models.TestJob{}, ErrForbidden
+		}
+		endpointIDPtr = &cleanEndpointID
+		if strings.TrimSpace(req.URL) == "" {
+			req.URL = ep.EndpointURL
+		}
+		if strings.TrimSpace(req.Method) == "" {
+			req.Method = ep.HTTPMethod
+		}
+	}
+
+	norm, err := s.configService.validateAndNormalize(ctx, models.TestConfigInput{
+		Name:            req.Name,
+		URL:             req.URL,
+		Method:          req.Method,
+		VirtualUsers:    req.VirtualUsers,
+		DurationSeconds: req.DurationSeconds,
+		TimeoutSeconds:  req.TimeoutSeconds,
+		Headers:         req.Headers,
+		Auth:            req.Auth,
+		Body:            req.Body,
+	})
+	if err != nil {
+		return models.TestJob{}, err
+	}
+
+	encryptedSecrets, err := s.configService.encryptSecrets(norm.secrets)
+	if err != nil {
+		return models.TestJob{}, err
+	}
+
+	job := models.TestJob{
+		ID:         uuid.NewString(),
+		UserID:     userID,
+		EndpointID: endpointIDPtr,
+		Configuration: models.TestJobConfigSnapshot{
+			Name:            norm.name,
+			URL:             norm.url,
+			Method:          norm.method,
+			VirtualUsers:    norm.virtualUsers,
+			DurationSeconds: norm.durationSeconds,
+			TimeoutSeconds:  norm.timeoutSeconds,
+			Headers:         norm.redactedHeaders,
+			Auth:            norm.authPreview,
+			Body:            norm.body,
+		},
+		EncryptedSecrets: encryptedSecrets,
+		Status:           models.JobStatusQueued,
+	}
+
+	created, err := s.jobRepo.Enqueue(ctx, job, s.limits.MaxActiveJobsPerUser)
+	if err != nil {
+		if errors.Is(err, repository.ErrConcurrencyLimitExceeded) {
+			return models.TestJob{}, ErrConcurrencyLimitExceeded
+		}
+		return models.TestJob{}, err
+	}
+	return created, nil
+}
+
+// ListJobs returns all test jobs owned by userID.
+func (s *TestJobService) ListJobs(ctx context.Context, userID string) ([]models.TestJob, error) {
+	if s.jobRepo == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if err := validateUUID(userID, "user_id"); err != nil {
+		return nil, err
+	}
+	return s.jobRepo.ListByUser(ctx, userID)
+}
+
+// GetJob returns a single test job if owned by userID.
+func (s *TestJobService) GetJob(ctx context.Context, userID, jobID string) (models.TestJob, error) {
+	if s.jobRepo == nil {
+		return models.TestJob{}, ErrServiceUnavailable
+	}
+	if err := validateUUID(userID, "user_id"); err != nil {
+		return models.TestJob{}, err
+	}
+	if err := validateUUID(jobID, "job_id"); err != nil {
+		return models.TestJob{}, err
+	}
+
+	job, err := s.jobRepo.GetByID(ctx, jobID)
+	if err != nil {
+		if errors.Is(err, repository.ErrTestJobNotFound) {
+			return models.TestJob{}, ErrTestJobNotFound
+		}
+		return models.TestJob{}, err
+	}
+	if job.UserID != userID {
+		return models.TestJob{}, ErrForbidden
+	}
+	return job, nil
+}
+
+// StopJob safely cancels a QUEUED or RUNNING job owned by userID.
+func (s *TestJobService) StopJob(ctx context.Context, userID, jobID string) (models.TestJob, error) {
+	if s.jobRepo == nil {
+		return models.TestJob{}, ErrServiceUnavailable
+	}
+	if err := validateUUID(userID, "user_id"); err != nil {
+		return models.TestJob{}, err
+	}
+	if err := validateUUID(jobID, "job_id"); err != nil {
+		return models.TestJob{}, err
+	}
+
+	cancelled, err := s.jobRepo.CancelByOwner(ctx, jobID, userID)
+	if err != nil {
+		switch {
+		case errors.Is(err, repository.ErrTestJobNotFound):
+			return models.TestJob{}, ErrTestJobNotFound
+		case errors.Is(err, repository.ErrJobForbidden):
+			return models.TestJob{}, ErrForbidden
+		case errors.Is(err, repository.ErrInvalidJobTransition):
+			return models.TestJob{}, ErrInvalidJobTransition
+		default:
+			return models.TestJob{}, err
+		}
+	}
+	return cancelled, nil
+}
+
+// ClaimNextJob claims the next QUEUED job under global and per-user concurrency limits.
+func (s *TestJobService) ClaimNextJob(ctx context.Context) (models.TestJob, error) {
+	if s.jobRepo == nil {
+		return models.TestJob{}, ErrServiceUnavailable
+	}
+	return s.jobRepo.ClaimNextJob(ctx, s.limits.MaxConcurrentJobsGlobal, s.limits.MaxConcurrentJobsPerUser)
+}
+
+// TransitionJob advances a job's status safely using state-machine rules.
+func (s *TestJobService) TransitionJob(ctx context.Context, jobID string, from, to models.JobStatus, errMsg string) (models.TestJob, error) {
+	if s.jobRepo == nil {
+		return models.TestJob{}, ErrServiceUnavailable
+	}
+	updated, err := s.jobRepo.TransitionStatus(ctx, jobID, from, to, errMsg)
+	if err != nil {
+		switch {
+		case errors.Is(err, repository.ErrTestJobNotFound):
+			return models.TestJob{}, ErrTestJobNotFound
+		case errors.Is(err, repository.ErrInvalidJobTransition):
+			return models.TestJob{}, ErrInvalidJobTransition
+		default:
+			return models.TestJob{}, err
+		}
+	}
+	return updated, nil
+}

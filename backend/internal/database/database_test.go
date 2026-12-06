@@ -73,8 +73,8 @@ func TestLoadMigrationsFromEmbeddedFS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations(migrations.Files) failed: %v", err)
 	}
-	if len(migs) != 4 {
-		t.Fatalf("len(migs) = %d, want 4", len(migs))
+	if len(migs) != 5 {
+		t.Fatalf("len(migs) = %d, want 5", len(migs))
 	}
 	if migs[0].Version != 1 || migs[0].Name != "init" {
 		t.Errorf("unexpected first migration metadata: %+v", migs[0])
@@ -87,6 +87,9 @@ func TestLoadMigrationsFromEmbeddedFS(t *testing.T) {
 	}
 	if migs[3].Version != 4 || migs[3].Name != "create_test_configurations" {
 		t.Errorf("unexpected fourth migration metadata: %+v", migs[3])
+	}
+	if migs[4].Version != 5 || migs[4].Name != "create_test_jobs" {
+		t.Errorf("unexpected fifth migration metadata: %+v", migs[4])
 	}
 	for _, mig := range migs {
 		if strings.TrimSpace(mig.UpSQL) == "" || strings.TrimSpace(mig.DownSQL) == "" {

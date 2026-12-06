@@ -805,3 +805,218 @@ func TestRouterTestConfigurationsAndPreview(t *testing.T) {
 		t.Fatalf("User A delete = %d", rec.Code)
 	}
 }
+
+type inMemoryTestJobRepo struct {
+	mu   sync.Mutex
+	jobs map[string]models.TestJob
+}
+
+func newInMemoryTestJobRepo() *inMemoryTestJobRepo {
+	return &inMemoryTestJobRepo{jobs: make(map[string]models.TestJob)}
+}
+
+func (m *inMemoryTestJobRepo) Enqueue(_ context.Context, job models.TestJob, maxActivePerUser int) (models.TestJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if maxActivePerUser > 0 {
+		active := 0
+		for _, existing := range m.jobs {
+			if existing.UserID == job.UserID && (existing.Status == models.JobStatusQueued || existing.Status == models.JobStatusRunning) {
+				active++
+			}
+		}
+		if active >= maxActivePerUser {
+			return models.TestJob{}, repository.ErrConcurrencyLimitExceeded
+		}
+	}
+	job.Status = models.JobStatusQueued
+	job.CreatedAt = time.Now().UTC()
+	m.jobs[job.ID] = job
+	return job, nil
+}
+
+func (m *inMemoryTestJobRepo) ListByUser(_ context.Context, userID string) ([]models.TestJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	res := make([]models.TestJob, 0)
+	for _, j := range m.jobs {
+		if j.UserID == userID {
+			res = append(res, j)
+		}
+	}
+	return res, nil
+}
+
+func (m *inMemoryTestJobRepo) GetByID(_ context.Context, id string) (models.TestJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok := m.jobs[id]
+	if !ok {
+		return models.TestJob{}, repository.ErrTestJobNotFound
+	}
+	return j, nil
+}
+
+func (m *inMemoryTestJobRepo) ClaimNextJob(_ context.Context, _, _ int) (models.TestJob, error) {
+	return models.TestJob{}, repository.ErrNoQueuedJobs
+}
+
+func (m *inMemoryTestJobRepo) CancelByOwner(_ context.Context, jobID, userID string) (models.TestJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok := m.jobs[jobID]
+	if !ok {
+		return models.TestJob{}, repository.ErrTestJobNotFound
+	}
+	if j.UserID != userID {
+		return models.TestJob{}, repository.ErrJobForbidden
+	}
+	if !models.CanTransition(j.Status, models.JobStatusCancelled) {
+		return models.TestJob{}, repository.ErrInvalidJobTransition
+	}
+	now := time.Now().UTC()
+	j.Status = models.JobStatusCancelled
+	j.CompletedAt = &now
+	m.jobs[jobID] = j
+	return j, nil
+}
+
+func (m *inMemoryTestJobRepo) TransitionStatus(_ context.Context, jobID string, from, to models.JobStatus, errMsg string) (models.TestJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok := m.jobs[jobID]
+	if !ok {
+		return models.TestJob{}, repository.ErrTestJobNotFound
+	}
+	if j.Status != from || !models.CanTransition(from, to) {
+		return models.TestJob{}, repository.ErrInvalidJobTransition
+	}
+	now := time.Now().UTC()
+	j.Status = to
+	j.ErrorMessage = errMsg
+	if to.IsTerminal() {
+		j.CompletedAt = &now
+	}
+	m.jobs[jobID] = j
+	return j, nil
+}
+
+func TestRouterTestJobsLifecycleAndOwnership(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := log.New(&logBuf, "", 0)
+
+	healthSvc := service.NewHealthServiceWithDeps("pertaas-backend", stubDBPinger{}, nil)
+	authSvc, err := service.NewAuthService(newInMemoryUserRepo(), config.AuthConfig{
+		JWTSecret:  "0123456789abcdef0123456789abcdef",
+		JWTExpiry:  time.Hour,
+		JWTIssuer:  "pertaas-test",
+		BcryptCost: bcrypt.MinCost,
+	})
+	if err != nil {
+		t.Fatalf("NewAuthService() error: %v", err)
+	}
+
+	validator := security.NewURLValidatorWithResolver(&stubIPResolver{
+		ips: map[string][]net.IPAddr{
+			"test.k6.io": {{IP: net.ParseIP("93.184.216.34")}},
+		},
+	}, time.Second)
+	cipher, _ := security.NewSecretCipher("0123456789abcdef0123456789abcdef")
+	limits := config.TestLimitsConfig{
+		MaxVirtualUsers:          50,
+		MaxTestDurationSeconds:   120,
+		MaxRequestTimeoutSeconds: 30,
+		MaxRequestSizeBytes:      4096,
+		MaxActiveJobsPerUser:     1,
+		MaxConcurrentJobsGlobal:  5,
+		MaxConcurrentJobsPerUser: 2,
+	}
+
+	tcSvc := service.NewTestConfigService(newInMemoryTestConfigRepo(), validator, cipher, limits)
+	jobSvc := service.NewTestJobService(newInMemoryTestJobRepo(), newInMemoryAppRepo(), tcSvc, limits)
+
+	router := NewRouterWithDeps(RouterDeps{
+		Health:        handlers.NewHealthHandler(healthSvc),
+		Ready:         handlers.NewReadyHandler(healthSvc),
+		Auth:          handlers.NewAuthHandler(authSvc),
+		TestJobs:      handlers.NewTestJobHandler(jobSvc),
+		Authenticator: authSvc,
+	}, config.Config{
+		ServiceName:        "pertaas-backend",
+		CORSAllowedOrigins: []string{"http://localhost:5173"},
+	}, logger)
+
+	regUser := func(email string) string {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPost,
+			"/api/auth/register",
+			bytes.NewBufferString(`{"name":"Tester","email":"`+email+`","password":"Password123!"}`),
+		))
+		var res service.AuthResult
+		_ = json.NewDecoder(rec.Body).Decode(&res)
+		return res.Token
+	}
+
+	tokenA := regUser("joba@example.com")
+	tokenB := regUser("jobb@example.com")
+
+	doReq := func(method, path, token, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Unauthenticated rejected
+	if rec := doReq(http.MethodPost, "/api/tests", "", `{"url":"https://test.k6.io","method":"GET","virtual_users":10,"duration_seconds":30,"timeout_seconds":10}`); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated POST /api/tests = %d, want 401", rec.Code)
+	}
+
+	// Submit job as User A -> 201 QUEUED
+	subRec := doReq(http.MethodPost, "/api/tests", tokenA, `{"url":"https://test.k6.io","method":"GET","virtual_users":10,"duration_seconds":30,"timeout_seconds":10}`)
+	if subRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/tests = %d: %s", subRec.Code, subRec.Body.String())
+	}
+	var subBody map[string]models.TestJob
+	_ = json.NewDecoder(subRec.Body).Decode(&subBody)
+	jobID := subBody["job"].ID
+	if subBody["job"].Status != models.JobStatusQueued {
+		t.Fatalf("initial status = %q, want QUEUED", subBody["job"].Status)
+	}
+
+	// 2nd active job exceeds MaxActiveJobsPerUser=1 -> 429
+	if rec := doReq(http.MethodPost, "/api/tests", tokenA, `{"url":"https://test.k6.io","method":"GET","virtual_users":5,"duration_seconds":10,"timeout_seconds":5}`); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("2nd active job = %d, want 429", rec.Code)
+	}
+
+	// User B cannot get or stop User A's job
+	if rec := doReq(http.MethodGet, "/api/tests/"+jobID, tokenB, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("User B get job = %d, want 403", rec.Code)
+	}
+	if rec := doReq(http.MethodPost, "/api/tests/"+jobID+"/stop", tokenB, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("User B stop job = %d, want 403", rec.Code)
+	}
+
+	// User A lists and stops job -> CANCELLED
+	if rec := doReq(http.MethodGet, "/api/tests", tokenA, ""); rec.Code != http.StatusOK {
+		t.Fatalf("User A list jobs = %d", rec.Code)
+	}
+	stopRec := doReq(http.MethodPost, "/api/tests/"+jobID+"/stop", tokenA, "")
+	if stopRec.Code != http.StatusOK {
+		t.Fatalf("User A stop job = %d: %s", stopRec.Code, stopRec.Body.String())
+	}
+	var stopBody map[string]models.TestJob
+	_ = json.NewDecoder(stopRec.Body).Decode(&stopBody)
+	if stopBody["job"].Status != models.JobStatusCancelled || stopBody["job"].CompletedAt == nil {
+		t.Fatalf("unexpected stopped job: %+v", stopBody["job"])
+	}
+
+	// Re-stopping cancelled job -> 409 Conflict
+	if rec := doReq(http.MethodPost, "/api/tests/"+jobID+"/stop", tokenA, ""); rec.Code != http.StatusConflict {
+		t.Fatalf("re-stop cancelled job = %d, want 409", rec.Code)
+	}
+}

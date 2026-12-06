@@ -33,14 +33,18 @@ type TestLimitsConfig struct {
 	MaxTestDurationSeconds   int
 	MaxRequestTimeoutSeconds int
 	MaxRequestSizeBytes      int
+	MaxActiveJobsPerUser     int
+	MaxConcurrentJobsGlobal  int
+	MaxConcurrentJobsPerUser int
 	EncryptionKey            string
 }
 
 // String redacts the encryption key when TestLimitsConfig is formatted.
 func (t TestLimitsConfig) String() string {
 	return fmt.Sprintf(
-		"TestLimitsConfig{MaxVirtualUsers:%d MaxTestDurationSeconds:%d MaxRequestTimeoutSeconds:%d MaxRequestSizeBytes:%d EncryptionKey:[REDACTED]}",
+		"TestLimitsConfig{MaxVirtualUsers:%d MaxTestDurationSeconds:%d MaxRequestTimeoutSeconds:%d MaxRequestSizeBytes:%d MaxActiveJobsPerUser:%d MaxConcurrentJobsGlobal:%d MaxConcurrentJobsPerUser:%d EncryptionKey:[REDACTED]}",
 		t.MaxVirtualUsers, t.MaxTestDurationSeconds, t.MaxRequestTimeoutSeconds, t.MaxRequestSizeBytes,
+		t.MaxActiveJobsPerUser, t.MaxConcurrentJobsGlobal, t.MaxConcurrentJobsPerUser,
 	)
 }
 
@@ -180,11 +184,29 @@ func loadTestLimitsConfig() (TestLimitsConfig, error) {
 		return TestLimitsConfig{}, fmt.Errorf("invalid MAX_REQUEST_SIZE_BYTES: %w", err)
 	}
 
+	maxActivePerUser, err := getIntEnv("MAX_ACTIVE_JOBS_PER_USER", 5, 1)
+	if err != nil {
+		return TestLimitsConfig{}, fmt.Errorf("invalid MAX_ACTIVE_JOBS_PER_USER: %w", err)
+	}
+
+	maxConcurrentGlobal, err := getIntEnv("MAX_CONCURRENT_JOBS", 10, 1)
+	if err != nil {
+		return TestLimitsConfig{}, fmt.Errorf("invalid MAX_CONCURRENT_JOBS: %w", err)
+	}
+
+	maxConcurrentPerUser, err := getIntEnv("MAX_CONCURRENT_JOBS_PER_USER", 2, 1)
+	if err != nil {
+		return TestLimitsConfig{}, fmt.Errorf("invalid MAX_CONCURRENT_JOBS_PER_USER: %w", err)
+	}
+
 	return TestLimitsConfig{
 		MaxVirtualUsers:          maxVUs,
 		MaxTestDurationSeconds:   maxDuration,
 		MaxRequestTimeoutSeconds: maxTimeout,
 		MaxRequestSizeBytes:      maxReqSize,
+		MaxActiveJobsPerUser:     maxActivePerUser,
+		MaxConcurrentJobsGlobal:  maxConcurrentGlobal,
+		MaxConcurrentJobsPerUser: maxConcurrentPerUser,
 		EncryptionKey:            os.Getenv("TEST_AUTH_ENCRYPTION_KEY"),
 	}, nil
 }

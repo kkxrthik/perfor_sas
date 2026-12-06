@@ -35,6 +35,7 @@ func main() {
 	var userRepo repository.UserRepository
 	var appRepo repository.ApplicationRepository
 	var testConfigRepo repository.TestConfigRepository
+	var testJobRepo repository.TestJobRepository
 	db, err := database.OpenPool(cfg.DB)
 	if err != nil {
 		logger.Printf("warning: PostgreSQL pool not initialized (%v); /health/ready will report unavailable", err)
@@ -48,6 +49,7 @@ func main() {
 		userRepo = repository.NewPostgresUserRepository(db.SQL())
 		appRepo = repository.NewPostgresApplicationRepository(db.SQL())
 		testConfigRepo = repository.NewPostgresTestConfigRepository(db.SQL())
+		testJobRepo = repository.NewPostgresTestJobRepository(db.SQL())
 
 		if pingErr := db.Ping(context.Background()); pingErr != nil {
 			logger.Printf("warning: initial PostgreSQL ping failed (%v); /health/ready will retry on requests", pingErr)
@@ -76,6 +78,9 @@ func main() {
 	testConfigSvc := service.NewTestConfigService(testConfigRepo, urlValidator, secretCipher, cfg.TestLimits)
 	testConfigHandler := handlers.NewTestConfigHandler(testConfigSvc)
 
+	testJobSvc := service.NewTestJobService(testJobRepo, appRepo, testConfigSvc, cfg.TestLimits)
+	testJobHandler := handlers.NewTestJobHandler(testJobSvc)
+
 	healthService := service.NewHealthServiceWithDeps(cfg.ServiceName, dbPinger, nil)
 	router := routes.NewRouterWithDeps(routes.RouterDeps{
 		Health:        handlers.NewHealthHandler(healthService),
@@ -83,6 +88,7 @@ func main() {
 		Auth:          authHandler,
 		Applications:  appHandler,
 		TestConfigs:   testConfigHandler,
+		TestJobs:      testJobHandler,
 		Authenticator: authenticator,
 	}, cfg, logger)
 
