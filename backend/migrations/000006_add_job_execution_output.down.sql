@@ -1,0 +1,4 @@
+ALTER TABLE test_jobs
+    DROP COLUMN IF EXISTS exit_code,
+    DROP COLUMN IF EXISTS stderr,
+    DROP COLUMN IF EXISTS stdout;

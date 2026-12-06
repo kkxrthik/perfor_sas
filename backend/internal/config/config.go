@@ -25,6 +25,16 @@ type Config struct {
 	DB                 DatabaseConfig
 	Auth               AuthConfig
 	TestLimits         TestLimitsConfig
+	K6                 K6Config
+}
+
+// K6Config configures local k6 execution and background worker behavior.
+type K6Config struct {
+	BinaryPath           string
+	UseWSL               string
+	ExecutionGracePeriod time.Duration
+	WorkerEnabled        bool
+	WorkerPollInterval   time.Duration
 }
 
 // TestLimitsConfig defines server-enforced ceiling limits and encryption settings for test configs.
@@ -145,6 +155,11 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	k6Cfg, err := loadK6Config()
+	if err != nil {
+		return Config{}, err
+	}
+
 	origins := parseCSV(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:5173"))
 
 	return Config{
@@ -160,6 +175,43 @@ func Load() (Config, error) {
 		DB:                 dbCfg,
 		Auth:               authCfg,
 		TestLimits:         limitsCfg,
+		K6:                 k6Cfg,
+	}, nil
+}
+
+func loadK6Config() (K6Config, error) {
+	useWSL := strings.ToLower(getEnv("K6_USE_WSL", "auto"))
+	switch useWSL {
+	case "auto", "true", "false":
+	default:
+		return K6Config{}, fmt.Errorf("invalid K6_USE_WSL %q: must be auto, true, or false", useWSL)
+	}
+
+	gracePeriod, err := getDurationEnv("K6_EXECUTION_GRACE_PERIOD", 15*time.Second)
+	if err != nil {
+		return K6Config{}, fmt.Errorf("invalid K6_EXECUTION_GRACE_PERIOD: %w", err)
+	}
+
+	pollInterval, err := getDurationEnv("WORKER_POLL_INTERVAL", time.Second)
+	if err != nil {
+		return K6Config{}, fmt.Errorf("invalid WORKER_POLL_INTERVAL: %w", err)
+	}
+
+	workerEnabled := true
+	if raw := strings.TrimSpace(os.Getenv("WORKER_ENABLED")); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return K6Config{}, fmt.Errorf("invalid WORKER_ENABLED %q: %w", raw, err)
+		}
+		workerEnabled = b
+	}
+
+	return K6Config{
+		BinaryPath:           getEnv("K6_BINARY_PATH", "k6"),
+		UseWSL:               useWSL,
+		ExecutionGracePeriod: gracePeriod,
+		WorkerEnabled:        workerEnabled,
+		WorkerPollInterval:   pollInterval,
 	}, nil
 }
 

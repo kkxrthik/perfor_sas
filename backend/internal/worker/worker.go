@@ -1,0 +1,285 @@
+package worker
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/kkxrthik/perfor_sas/backend/internal/config"
+	"github.com/kkxrthik/perfor_sas/backend/internal/k6runner"
+	"github.com/kkxrthik/perfor_sas/backend/internal/models"
+	"github.com/kkxrthik/perfor_sas/backend/internal/repository"
+	"github.com/kkxrthik/perfor_sas/backend/internal/security"
+	"github.com/kkxrthik/perfor_sas/backend/internal/service"
+)
+
+// JobExecutor runs a prepared k6 ExecutionSpec and returns captured output and status.
+type JobExecutor interface {
+	Run(ctx context.Context, spec k6runner.ExecutionSpec) k6runner.RunResult
+}
+
+// Worker claims QUEUED jobs from PostgreSQL, generates and executes k6 scripts,
+// tracks active cancellations, and persists execution outputs and status updates.
+type Worker struct {
+	jobRepo      repository.TestJobRepository
+	configSvc    *service.TestConfigService
+	urlValidator *security.URLValidator
+	executor     JobExecutor
+	limits       config.TestLimitsConfig
+	pollInterval time.Duration
+	logger       *log.Logger
+
+	notifyCh chan struct{}
+
+	mu            sync.Mutex
+	activeCancels map[string]context.CancelFunc
+	wg            sync.WaitGroup
+}
+
+// NewWorker constructs a background test execution Worker.
+func NewWorker(
+	jobRepo repository.TestJobRepository,
+	configSvc *service.TestConfigService,
+	urlValidator *security.URLValidator,
+	executor JobExecutor,
+	limits config.TestLimitsConfig,
+	pollInterval time.Duration,
+	logger *log.Logger,
+) *Worker {
+	if urlValidator == nil {
+		urlValidator = security.NewURLValidator()
+	}
+	if pollInterval <= 0 {
+		pollInterval = time.Second
+	}
+	if logger == nil {
+		logger = log.Default()
+	}
+	return &Worker{
+		jobRepo:       jobRepo,
+		configSvc:     configSvc,
+		urlValidator:  urlValidator,
+		executor:      executor,
+		limits:        limits,
+		pollInterval:  pollInterval,
+		logger:        logger,
+		notifyCh:      make(chan struct{}, 1),
+		activeCancels: make(map[string]context.CancelFunc),
+	}
+}
+
+// NotifyQueued wakes the worker loop immediately when a new job is enqueued.
+func (w *Worker) NotifyQueued() {
+	select {
+	case w.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+// CancelRunningJob cancels an in-flight k6 execution for jobID, if running on this worker.
+func (w *Worker) CancelRunningJob(jobID string) {
+	w.mu.Lock()
+	cancel, ok := w.activeCancels[jobID]
+	w.mu.Unlock()
+	if ok && cancel != nil {
+		cancel()
+	}
+}
+
+// Start runs the worker dispatch loop until ctx is cancelled and waits for active jobs to drain.
+func (w *Worker) Start(ctx context.Context) {
+	if w.jobRepo == nil || w.executor == nil {
+		return
+	}
+
+	maxWorkers := w.limits.MaxConcurrentJobsGlobal
+	if maxWorkers < 1 {
+		maxWorkers = 1
+	}
+	sem := make(chan struct{}, maxWorkers)
+
+	ticker := time.NewTicker(w.pollInterval)
+	defer ticker.Stop()
+
+	w.logger.Printf("test execution worker started (poll_interval=%s max_concurrent=%d)", w.pollInterval, maxWorkers)
+
+	for {
+		w.dispatchAvailable(ctx, sem)
+
+		select {
+		case <-ctx.Done():
+			w.logger.Printf("test execution worker stopping, waiting for active jobs")
+			w.wg.Wait()
+			w.logger.Printf("test execution worker stopped")
+			return
+		case <-w.notifyCh:
+		case <-ticker.C:
+		}
+	}
+}
+
+func (w *Worker) dispatchAvailable(ctx context.Context, sem chan struct{}) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		select {
+		case sem <- struct{}{}:
+		default:
+			return
+		}
+
+		job, err := w.jobRepo.ClaimNextJob(ctx, w.limits.MaxConcurrentJobsGlobal, w.limits.MaxConcurrentJobsPerUser)
+		if err != nil {
+			<-sem
+			if !errors.Is(err, repository.ErrNoQueuedJobs) && ctx.Err() == nil {
+				w.logger.Printf("worker failed to claim queued job: %v", err)
+			}
+			return
+		}
+
+		w.wg.Add(1)
+		go func(claimed models.TestJob) {
+			defer w.wg.Done()
+			defer func() { <-sem }()
+			w.executeClaimedJob(ctx, claimed)
+		}(job)
+	}
+}
+
+// ProcessNext synchronously claims and executes at most one QUEUED job.
+func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
+	if w.jobRepo == nil || w.executor == nil {
+		return false, service.ErrServiceUnavailable
+	}
+
+	job, err := w.jobRepo.ClaimNextJob(ctx, w.limits.MaxConcurrentJobsGlobal, w.limits.MaxConcurrentJobsPerUser)
+	if err != nil {
+		if errors.Is(err, repository.ErrNoQueuedJobs) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	w.executeClaimedJob(ctx, job)
+	return true, nil
+}
+
+func (w *Worker) executeClaimedJob(parentCtx context.Context, job models.TestJob) {
+	jobCtx, cancel := context.WithCancel(parentCtx)
+	w.registerCancel(job.ID, cancel)
+	defer func() {
+		cancel()
+		w.unregisterCancel(job.ID)
+	}()
+
+	w.logger.Printf("executing job id=%s method=%s vus=%d duration=%ds", job.ID, job.Configuration.Method, job.Configuration.VirtualUsers, job.Configuration.DurationSeconds)
+
+	saveCtx := context.Background()
+
+	var secrets service.ProtectedSecrets
+	if job.EncryptedSecrets != "" {
+		if w.configSvc == nil {
+			w.failJob(saveCtx, job.ID, nil, "", "", "secret decryption service unavailable")
+			return
+		}
+		var err error
+		secrets, err = w.configSvc.DecryptRawSecrets(job.EncryptedSecrets)
+		if err != nil {
+			w.failJob(saveCtx, job.ID, nil, "", "", "failed to decrypt job authentication configuration")
+			return
+		}
+	}
+
+	if _, err := w.urlValidator.RevalidateForExecution(jobCtx, job.Configuration.URL); err != nil {
+		w.failJob(saveCtx, job.ID, nil, "", "", fmt.Sprintf("target URL validation failed prior to execution: %v", err))
+		return
+	}
+
+	spec := buildExecutionSpec(job, secrets)
+	res := w.executor.Run(jobCtx, spec)
+	exitCode := res.ExitCode
+
+	var targetStatus models.JobStatus
+	var errMsg string
+	switch {
+	case res.Cancelled:
+		targetStatus = models.JobStatusCancelled
+		errMsg = "test execution cancelled"
+	case res.TimedOut:
+		targetStatus = models.JobStatusTimedOut
+		errMsg = "test execution timed out"
+	case res.Err != nil:
+		targetStatus = models.JobStatusFailed
+		errMsg = res.Err.Error()
+	default:
+		targetStatus = models.JobStatusCompleted
+	}
+
+	updated, err := w.jobRepo.SaveExecutionResult(saveCtx, job.ID, targetStatus, res.Stdout, res.Stderr, &exitCode, errMsg)
+	if err != nil {
+		w.logger.Printf("failed to save execution result for job id=%s: %v", job.ID, err)
+		return
+	}
+	w.logger.Printf("finished job id=%s status=%s exit_code=%d", updated.ID, updated.Status, exitCode)
+}
+
+func (w *Worker) failJob(ctx context.Context, jobID string, exitCode *int, stdout, stderr, reason string) {
+	if _, err := w.jobRepo.SaveExecutionResult(ctx, jobID, models.JobStatusFailed, stdout, stderr, exitCode, reason); err != nil {
+		w.logger.Printf("failed to record failure for job id=%s: %v", jobID, err)
+	}
+}
+
+func (w *Worker) registerCancel(jobID string, cancel context.CancelFunc) {
+	w.mu.Lock()
+	w.activeCancels[jobID] = cancel
+	w.mu.Unlock()
+}
+
+func (w *Worker) unregisterCancel(jobID string) {
+	w.mu.Lock()
+	delete(w.activeCancels, jobID)
+	w.mu.Unlock()
+}
+
+func buildExecutionSpec(job models.TestJob, secrets service.ProtectedSecrets) k6runner.ExecutionSpec {
+	headers := make(map[string]string, len(job.Configuration.Headers)+len(secrets.SensitiveHeaders)+1)
+	for k, v := range job.Configuration.Headers {
+		headers[k] = v
+	}
+	for k, v := range secrets.SensitiveHeaders {
+		headers[k] = v
+	}
+
+	switch secrets.Auth.Type {
+	case "bearer":
+		if secrets.Auth.Token != "" {
+			headers["Authorization"] = "Bearer " + secrets.Auth.Token
+		}
+	case "api_key":
+		if secrets.Auth.HeaderName != "" && secrets.Auth.APIKey != "" {
+			headers[secrets.Auth.HeaderName] = secrets.Auth.APIKey
+		}
+	case "basic":
+		if secrets.Auth.Username != "" {
+			encoded := base64.StdEncoding.EncodeToString([]byte(secrets.Auth.Username + ":" + secrets.Auth.Password))
+			headers["Authorization"] = "Basic " + encoded
+		}
+	}
+
+	return k6runner.ExecutionSpec{
+		JobID:           job.ID,
+		URL:             job.Configuration.URL,
+		Method:          job.Configuration.Method,
+		VirtualUsers:    job.Configuration.VirtualUsers,
+		DurationSeconds: job.Configuration.DurationSeconds,
+		TimeoutSeconds:  job.Configuration.TimeoutSeconds,
+		Headers:         headers,
+		Body:            job.Configuration.Body,
+	}
+}

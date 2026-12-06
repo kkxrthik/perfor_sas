@@ -238,14 +238,19 @@ func (s *TestConfigService) DecryptSecretsForExecution(ctx context.Context, user
 	if err != nil {
 		return ProtectedSecrets{}, err
 	}
-	if cfg.EncryptedSecrets == "" {
+	return s.DecryptRawSecrets(cfg.EncryptedSecrets)
+}
+
+// DecryptRawSecrets decrypts an AES-256-GCM secret bundle in memory for job execution.
+func (s *TestConfigService) DecryptRawSecrets(encryptedSecrets string) (ProtectedSecrets, error) {
+	if encryptedSecrets == "" {
 		return ProtectedSecrets{Auth: models.TestAuthInput{Type: "none"}}, nil
 	}
 	if s.cipher == nil {
 		return ProtectedSecrets{}, ErrServiceUnavailable
 	}
 
-	plaintext, err := s.cipher.Decrypt(cfg.EncryptedSecrets)
+	plaintext, err := s.cipher.Decrypt(encryptedSecrets)
 	if err != nil {
 		return ProtectedSecrets{}, fmt.Errorf("decrypt test configuration secrets: %w", err)
 	}

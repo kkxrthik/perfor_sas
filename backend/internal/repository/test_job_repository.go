@@ -23,7 +23,10 @@ var (
 	ErrJobForbidden = errors.New("forbidden")
 )
 
-const jobClaimAdvisoryLockKey int64 = 74829103
+const (
+	jobClaimAdvisoryLockKey int64 = 74829103
+	testJobColumns                = `id, user_id, endpoint_id, configuration, encrypted_secrets, status, error_message, stdout, stderr, exit_code, created_at, started_at, completed_at`
+)
 
 // TestJobRepository defines persistent queue and lifecycle operations for test jobs.
 type TestJobRepository interface {
@@ -33,6 +36,7 @@ type TestJobRepository interface {
 	ClaimNextJob(ctx context.Context, maxGlobalRunning, maxPerUserRunning int) (models.TestJob, error)
 	CancelByOwner(ctx context.Context, jobID, userID string) (models.TestJob, error)
 	TransitionStatus(ctx context.Context, jobID string, from, to models.JobStatus, errorMessage string) (models.TestJob, error)
+	SaveExecutionResult(ctx context.Context, jobID string, to models.JobStatus, stdout, stderr string, exitCode *int, errorMessage string) (models.TestJob, error)
 }
 
 // PostgresTestJobRepository implements TestJobRepository with PostgreSQL transactional locking.
@@ -77,12 +81,12 @@ func (r *PostgresTestJobRepository) Enqueue(ctx context.Context, job models.Test
 		}
 	}
 
-	const insertQuery = `
+	insertQuery := `
 		INSERT INTO test_jobs (
 			id, user_id, endpoint_id, configuration, encrypted_secrets, status, error_message
 		)
 		VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7)
-		RETURNING id, user_id, endpoint_id, configuration, encrypted_secrets, status, error_message, created_at, started_at, completed_at`
+		RETURNING ` + testJobColumns
 
 	created, err := scanTestJobRow(tx.QueryRowContext(
 		ctx,
@@ -107,8 +111,8 @@ func (r *PostgresTestJobRepository) Enqueue(ctx context.Context, job models.Test
 
 // ListByUser returns all test jobs owned by userID ordered newest first.
 func (r *PostgresTestJobRepository) ListByUser(ctx context.Context, userID string) ([]models.TestJob, error) {
-	const query = `
-		SELECT id, user_id, endpoint_id, configuration, encrypted_secrets, status, error_message, created_at, started_at, completed_at
+	query := `
+		SELECT ` + testJobColumns + `
 		FROM test_jobs
 		WHERE user_id = $1
 		ORDER BY created_at DESC`
@@ -135,8 +139,8 @@ func (r *PostgresTestJobRepository) ListByUser(ctx context.Context, userID strin
 
 // GetByID fetches a test job by UUID.
 func (r *PostgresTestJobRepository) GetByID(ctx context.Context, id string) (models.TestJob, error) {
-	const query = `
-		SELECT id, user_id, endpoint_id, configuration, encrypted_secrets, status, error_message, created_at, started_at, completed_at
+	query := `
+		SELECT ` + testJobColumns + `
 		FROM test_jobs
 		WHERE id = $1`
 
@@ -209,12 +213,12 @@ func (r *PostgresTestJobRepository) ClaimNextJob(ctx context.Context, maxGlobalR
 		return models.TestJob{}, fmt.Errorf("select queued job: %w", err)
 	}
 
-	const claimUpdate = `
+	claimUpdate := `
 		UPDATE test_jobs
 		SET status = 'RUNNING',
 		    started_at = NOW()
 		WHERE id = $1 AND status = 'QUEUED'
-		RETURNING id, user_id, endpoint_id, configuration, encrypted_secrets, status, error_message, created_at, started_at, completed_at`
+		RETURNING ` + testJobColumns
 
 	claimed, err := scanTestJobRow(tx.QueryRowContext(ctx, claimUpdate, jobID))
 	if err != nil {
@@ -238,8 +242,8 @@ func (r *PostgresTestJobRepository) CancelByOwner(ctx context.Context, jobID, us
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	const lockQuery = `
-		SELECT id, user_id, endpoint_id, configuration, encrypted_secrets, status, error_message, created_at, started_at, completed_at
+	lockQuery := `
+		SELECT ` + testJobColumns + `
 		FROM test_jobs
 		WHERE id = $1
 		FOR UPDATE`
@@ -260,12 +264,12 @@ func (r *PostgresTestJobRepository) CancelByOwner(ctx context.Context, jobID, us
 		return models.TestJob{}, fmt.Errorf("%w: cannot cancel job in status %s", ErrInvalidJobTransition, existing.Status)
 	}
 
-	const updateQuery = `
+	updateQuery := `
 		UPDATE test_jobs
 		SET status = 'CANCELLED',
 		    completed_at = NOW()
 		WHERE id = $1 AND status IN ('QUEUED', 'RUNNING')
-		RETURNING id, user_id, endpoint_id, configuration, encrypted_secrets, status, error_message, created_at, started_at, completed_at`
+		RETURNING ` + testJobColumns
 
 	cancelled, err := scanTestJobRow(tx.QueryRowContext(ctx, updateQuery, jobID))
 	if err != nil {
@@ -284,14 +288,14 @@ func (r *PostgresTestJobRepository) TransitionStatus(ctx context.Context, jobID 
 		return models.TestJob{}, fmt.Errorf("%w: %s -> %s", ErrInvalidJobTransition, from, to)
 	}
 
-	const query = `
+	query := `
 		UPDATE test_jobs
 		SET status = $3,
 		    error_message = CASE WHEN $4 <> '' THEN $4 ELSE error_message END,
 		    started_at = CASE WHEN $3 = 'RUNNING' AND started_at IS NULL THEN NOW() ELSE started_at END,
 		    completed_at = CASE WHEN $3 IN ('COMPLETED', 'FAILED', 'CANCELLED', 'TIMED_OUT') THEN NOW() ELSE completed_at END
 		WHERE id = $1 AND status = $2
-		RETURNING id, user_id, endpoint_id, configuration, encrypted_secrets, status, error_message, created_at, started_at, completed_at`
+		RETURNING ` + testJobColumns
 
 	updated, err := scanTestJobRow(r.db.QueryRowContext(ctx, query, jobID, string(from), string(to), errorMessage))
 	if err != nil {
@@ -306,11 +310,55 @@ func (r *PostgresTestJobRepository) TransitionStatus(ctx context.Context, jobID 
 	return updated, nil
 }
 
+// SaveExecutionResult persists k6 stdout/stderr/exit_code and transitions RUNNING jobs to `to`.
+// If the job was already cancelled concurrently, CANCELLED status and completed_at are preserved.
+func (r *PostgresTestJobRepository) SaveExecutionResult(
+	ctx context.Context,
+	jobID string,
+	to models.JobStatus,
+	stdout, stderr string,
+	exitCode *int,
+	errorMessage string,
+) (models.TestJob, error) {
+	if !to.IsTerminal() {
+		return models.TestJob{}, fmt.Errorf("%w: execution result target status %s must be terminal", ErrInvalidJobTransition, to)
+	}
+
+	query := `
+		UPDATE test_jobs
+		SET status = CASE WHEN status = 'CANCELLED' THEN 'CANCELLED' ELSE $2 END,
+		    stdout = $3,
+		    stderr = $4,
+		    exit_code = $5,
+		    error_message = CASE WHEN status = 'CANCELLED' THEN error_message WHEN $6 <> '' THEN $6 ELSE error_message END,
+		    completed_at = COALESCE(completed_at, NOW())
+		WHERE id = $1 AND status IN ('RUNNING', 'CANCELLED')
+		RETURNING ` + testJobColumns
+
+	var codeVal sql.NullInt64
+	if exitCode != nil {
+		codeVal = sql.NullInt64{Int64: int64(*exitCode), Valid: true}
+	}
+
+	updated, err := scanTestJobRow(r.db.QueryRowContext(ctx, query, jobID, string(to), stdout, stderr, codeVal, errorMessage))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			if _, getErr := r.GetByID(ctx, jobID); errors.Is(getErr, ErrTestJobNotFound) {
+				return models.TestJob{}, ErrTestJobNotFound
+			}
+			return models.TestJob{}, ErrInvalidJobTransition
+		}
+		return models.TestJob{}, fmt.Errorf("save execution result: %w", err)
+	}
+	return updated, nil
+}
+
 func scanTestJobRow(row rowScanner) (models.TestJob, error) {
 	var job models.TestJob
 	var endpointID sql.NullString
 	var cfgRaw []byte
 	var statusStr string
+	var exitCode sql.NullInt64
 	var startedAt sql.NullTime
 	var completedAt sql.NullTime
 
@@ -322,6 +370,9 @@ func scanTestJobRow(row rowScanner) (models.TestJob, error) {
 		&job.EncryptedSecrets,
 		&statusStr,
 		&job.ErrorMessage,
+		&job.Stdout,
+		&job.Stderr,
+		&exitCode,
 		&job.CreatedAt,
 		&startedAt,
 		&completedAt,
@@ -335,6 +386,10 @@ func scanTestJobRow(row rowScanner) (models.TestJob, error) {
 		job.EndpointID = &epID
 	}
 	job.Status = models.JobStatus(statusStr)
+	if exitCode.Valid {
+		code := int(exitCode.Int64)
+		job.ExitCode = &code
+	}
 	if startedAt.Valid {
 		t := startedAt.Time
 		job.StartedAt = &t

@@ -157,6 +157,41 @@ func (m *memoryTestJobRepo) TransitionStatus(_ context.Context, jobID string, fr
 	return j, nil
 }
 
+func (m *memoryTestJobRepo) SaveExecutionResult(
+	_ context.Context,
+	jobID string,
+	to models.JobStatus,
+	stdout, stderr string,
+	exitCode *int,
+	errorMessage string,
+) (models.TestJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	j, ok := m.jobs[jobID]
+	if !ok {
+		return models.TestJob{}, repository.ErrTestJobNotFound
+	}
+	if j.Status != models.JobStatusRunning && j.Status != models.JobStatusCancelled {
+		return models.TestJob{}, repository.ErrInvalidJobTransition
+	}
+	j.Stdout = stdout
+	j.Stderr = stderr
+	j.ExitCode = exitCode
+	if j.Status != models.JobStatusCancelled {
+		j.Status = to
+		if errorMessage != "" {
+			j.ErrorMessage = errorMessage
+		}
+	}
+	if j.CompletedAt == nil {
+		now := time.Now().UTC()
+		j.CompletedAt = &now
+	}
+	m.jobs[jobID] = j
+	return j, nil
+}
+
 func newTestJobServiceForUnitTest(t *testing.T, limits config.TestLimitsConfig) (*TestJobService, *memoryAppRepo) {
 	t.Helper()
 	resolver := &mockIPResolver{

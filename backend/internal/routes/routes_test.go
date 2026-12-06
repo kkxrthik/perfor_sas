@@ -901,6 +901,37 @@ func (m *inMemoryTestJobRepo) TransitionStatus(_ context.Context, jobID string, 
 	return j, nil
 }
 
+func (m *inMemoryTestJobRepo) SaveExecutionResult(
+	_ context.Context,
+	jobID string,
+	to models.JobStatus,
+	stdout, stderr string,
+	exitCode *int,
+	errorMessage string,
+) (models.TestJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok := m.jobs[jobID]
+	if !ok {
+		return models.TestJob{}, repository.ErrTestJobNotFound
+	}
+	j.Stdout = stdout
+	j.Stderr = stderr
+	j.ExitCode = exitCode
+	if j.Status != models.JobStatusCancelled {
+		j.Status = to
+		if errorMessage != "" {
+			j.ErrorMessage = errorMessage
+		}
+	}
+	if j.CompletedAt == nil {
+		now := time.Now().UTC()
+		j.CompletedAt = &now
+	}
+	m.jobs[jobID] = j
+	return j, nil
+}
+
 func TestRouterTestJobsLifecycleAndOwnership(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := log.New(&logBuf, "", 0)

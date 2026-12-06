@@ -21,12 +21,24 @@ var (
 	ErrConcurrencyLimitExceeded = errors.New("active job concurrency limit exceeded")
 )
 
+// JobExecutionHooks notifies background workers of newly queued or cancelled jobs.
+type JobExecutionHooks interface {
+	NotifyQueued()
+	CancelRunningJob(jobID string)
+}
+
 // TestJobService manages test job submission, queueing, ownership, cancellation, and safe worker claiming.
 type TestJobService struct {
 	jobRepo       repository.TestJobRepository
 	appRepo       repository.ApplicationRepository
 	configService *TestConfigService
 	limits        config.TestLimitsConfig
+	hooks         JobExecutionHooks
+}
+
+// SetExecutionHooks attaches optional worker notification and cancellation hooks.
+func (s *TestJobService) SetExecutionHooks(hooks JobExecutionHooks) {
+	s.hooks = hooks
 }
 
 // NewTestJobService constructs a TestJobService.
@@ -140,6 +152,9 @@ func (s *TestJobService) SubmitTest(ctx context.Context, userID string, req mode
 		}
 		return models.TestJob{}, err
 	}
+	if s.hooks != nil {
+		s.hooks.NotifyQueued()
+	}
 	return created, nil
 }
 
@@ -203,6 +218,9 @@ func (s *TestJobService) StopJob(ctx context.Context, userID, jobID string) (mod
 		default:
 			return models.TestJob{}, err
 		}
+	}
+	if s.hooks != nil {
+		s.hooks.CancelRunningJob(jobID)
 	}
 	return cancelled, nil
 }

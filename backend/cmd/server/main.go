@@ -7,16 +7,19 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 
 	"github.com/kkxrthik/perfor_sas/backend/internal/config"
 	"github.com/kkxrthik/perfor_sas/backend/internal/database"
 	"github.com/kkxrthik/perfor_sas/backend/internal/handlers"
+	"github.com/kkxrthik/perfor_sas/backend/internal/k6runner"
 	"github.com/kkxrthik/perfor_sas/backend/internal/middleware"
 	"github.com/kkxrthik/perfor_sas/backend/internal/repository"
 	"github.com/kkxrthik/perfor_sas/backend/internal/routes"
 	"github.com/kkxrthik/perfor_sas/backend/internal/security"
 	"github.com/kkxrthik/perfor_sas/backend/internal/service"
+	"github.com/kkxrthik/perfor_sas/backend/internal/worker"
 )
 
 func main() {
@@ -81,6 +84,13 @@ func main() {
 	testJobSvc := service.NewTestJobService(testJobRepo, appRepo, testConfigSvc, cfg.TestLimits)
 	testJobHandler := handlers.NewTestJobHandler(testJobSvc)
 
+	var execWorker *worker.Worker
+	if testJobRepo != nil && cfg.K6.WorkerEnabled {
+		runner := k6runner.NewRunner(cfg.K6)
+		execWorker = worker.NewWorker(testJobRepo, testConfigSvc, urlValidator, runner, cfg.TestLimits, cfg.K6.WorkerPollInterval, logger)
+		testJobSvc.SetExecutionHooks(execWorker)
+	}
+
 	healthService := service.NewHealthServiceWithDeps(cfg.ServiceName, dbPinger, nil)
 	router := routes.NewRouterWithDeps(routes.RouterDeps{
 		Health:        handlers.NewHealthHandler(healthService),
@@ -104,6 +114,15 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var workerWG sync.WaitGroup
+	if execWorker != nil {
+		workerWG.Add(1)
+		go func() {
+			defer workerWG.Done()
+			execWorker.Start(ctx)
+		}()
+	}
+
 	serverErr := make(chan error, 1)
 	go func() {
 		logger.Printf("starting %s on :%s (env=%s)", cfg.ServiceName, cfg.Port, cfg.AppEnv)
@@ -115,6 +134,8 @@ func main() {
 
 	select {
 	case err := <-serverErr:
+		stop()
+		workerWG.Wait()
 		if err != nil {
 			logger.Fatalf("server failed: %v", err)
 		}
@@ -126,6 +147,7 @@ func main() {
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			logger.Fatalf("graceful shutdown failed: %v", err)
 		}
+		workerWG.Wait()
 		logger.Printf("server stopped gracefully")
 	}
 }
