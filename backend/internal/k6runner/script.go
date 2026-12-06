@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 )
 
@@ -17,6 +18,7 @@ type ExecutionSpec struct {
 	TimeoutSeconds  int
 	Headers         map[string]string
 	Body            string
+	ResolvedIPs     []string
 }
 
 // String redacts Headers and Body so secrets never appear in logs.
@@ -72,6 +74,18 @@ func GenerateScript(spec ExecutionSpec) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("marshal headers: %w", err)
 	}
+	hostsLiteral := "{}"
+	if len(spec.ResolvedIPs) > 0 {
+		parsedURL, parseErr := url.Parse(spec.URL)
+		if parseErr != nil {
+			return "", fmt.Errorf("parse target URL: %w", parseErr)
+		}
+		hostsJSON, marshalErr := json.Marshal(map[string]string{parsedURL.Hostname(): spec.ResolvedIPs[0]})
+		if marshalErr != nil {
+			return "", fmt.Errorf("marshal validated DNS addresses: %w", marshalErr)
+		}
+		hostsLiteral = string(hostsJSON)
+	}
 
 	bodyLiteral := "null"
 	if spec.Body != "" && (method == "POST" || method == "PUT" || method == "PATCH") {
@@ -97,12 +111,14 @@ const REQUEST_TIMEOUT = %s;
 export const options = {
   vus: %d,
   duration: %s,
+  hosts: %s,
 };
 
 export default function () {
   const params = {
     headers: REQUEST_HEADERS,
     timeout: REQUEST_TIMEOUT,
+    redirects: 0,
   };
   const res = http.request(HTTP_METHOD, TARGET_URL, REQUEST_BODY, params);
   check(res, {
@@ -110,7 +126,7 @@ export default function () {
     'status is below 500': (r) => r.status > 0 && r.status < 500,
   });
 }
-`, string(urlJSON), string(methodJSON), string(headersJSON), bodyLiteral, string(timeoutLiteral), spec.VirtualUsers, string(durationLiteral))
+`, string(urlJSON), string(methodJSON), string(headersJSON), bodyLiteral, string(timeoutLiteral), spec.VirtualUsers, string(durationLiteral), hostsLiteral)
 
 	return script, nil
 }

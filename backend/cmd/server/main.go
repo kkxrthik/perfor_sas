@@ -91,7 +91,12 @@ func main() {
 
 	var execWorker *worker.Worker
 	if testJobRepo != nil && cfg.K6.WorkerEnabled {
-		runner := k6runner.NewRunner(cfg.K6)
+		var runner worker.JobExecutor
+		if cfg.K6.ExecutionMode == "local" {
+			runner = k6runner.NewRunner(cfg.K6)
+		} else {
+			runner = k6runner.NewDockerRunner(cfg.K6)
+		}
 		execWorker = worker.NewWorker(testJobRepo, testConfigSvc, urlValidator, runner, cfg.TestLimits, cfg.K6.WorkerPollInterval, logger)
 		execWorker.SetResultRepository(testResultRepo)
 		testJobSvc.SetExecutionHooks(execWorker)

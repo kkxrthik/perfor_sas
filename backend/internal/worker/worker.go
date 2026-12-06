@@ -204,12 +204,16 @@ func (w *Worker) executeClaimedJob(parentCtx context.Context, job models.TestJob
 		}
 	}
 
-	if _, err := w.urlValidator.RevalidateForExecution(jobCtx, job.Configuration.URL); err != nil {
+	validatedIPs, err := w.urlValidator.RevalidateForExecution(jobCtx, job.Configuration.URL)
+	if err != nil {
 		w.failJob(saveCtx, job.ID, nil, "", "", fmt.Sprintf("target URL validation failed prior to execution: %v", err))
 		return
 	}
 
 	spec := buildExecutionSpec(job, secrets)
+	for _, ip := range validatedIPs {
+		spec.ResolvedIPs = append(spec.ResolvedIPs, ip.String())
+	}
 	res := w.executor.Run(jobCtx, spec)
 	exitCode := res.ExitCode
 

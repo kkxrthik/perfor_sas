@@ -30,8 +30,14 @@ type Config struct {
 
 // K6Config configures local k6 execution and background worker behavior.
 type K6Config struct {
+	ExecutionMode        string
 	BinaryPath           string
 	UseWSL               string
+	DockerBinary         string
+	WorkerImage          string
+	WorkerNetwork        string
+	WorkerCPUs           string
+	WorkerMemory         string
 	ExecutionGracePeriod time.Duration
 	WorkerEnabled        bool
 	WorkerPollInterval   time.Duration
@@ -180,6 +186,10 @@ func Load() (Config, error) {
 }
 
 func loadK6Config() (K6Config, error) {
+	mode := strings.ToLower(getEnv("K6_EXECUTION_MODE", "docker"))
+	if mode != "docker" && mode != "local" {
+		return K6Config{}, fmt.Errorf("invalid K6_EXECUTION_MODE %q: must be docker or local", mode)
+	}
 	useWSL := strings.ToLower(getEnv("K6_USE_WSL", "auto"))
 	switch useWSL {
 	case "auto", "true", "false":
@@ -207,8 +217,14 @@ func loadK6Config() (K6Config, error) {
 	}
 
 	return K6Config{
+		ExecutionMode:        mode,
 		BinaryPath:           getEnv("K6_BINARY_PATH", "k6"),
 		UseWSL:               useWSL,
+		DockerBinary:         getEnv("DOCKER_BINARY", "docker"),
+		WorkerImage:          getEnv("K6_WORKER_IMAGE", "pertaas-k6-worker:local"),
+		WorkerNetwork:        getEnv("K6_WORKER_NETWORK", "bridge"),
+		WorkerCPUs:           getEnv("K6_WORKER_CPUS", "1.0"),
+		WorkerMemory:         getEnv("K6_WORKER_MEMORY", "512m"),
 		ExecutionGracePeriod: gracePeriod,
 		WorkerEnabled:        workerEnabled,
 		WorkerPollInterval:   pollInterval,
