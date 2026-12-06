@@ -15,6 +15,7 @@ import (
 	"github.com/kkxrthik/perfor_sas/backend/internal/middleware"
 	"github.com/kkxrthik/perfor_sas/backend/internal/repository"
 	"github.com/kkxrthik/perfor_sas/backend/internal/routes"
+	"github.com/kkxrthik/perfor_sas/backend/internal/security"
 	"github.com/kkxrthik/perfor_sas/backend/internal/service"
 )
 
@@ -32,6 +33,7 @@ func main() {
 
 	var dbPinger service.DBPinger
 	var userRepo repository.UserRepository
+	var appRepo repository.ApplicationRepository
 	db, err := database.OpenPool(cfg.DB)
 	if err != nil {
 		logger.Printf("warning: PostgreSQL pool not initialized (%v); /health/ready will report unavailable", err)
@@ -43,6 +45,7 @@ func main() {
 		}()
 		dbPinger = db
 		userRepo = repository.NewPostgresUserRepository(db.SQL())
+		appRepo = repository.NewPostgresApplicationRepository(db.SQL())
 
 		if pingErr := db.Ping(context.Background()); pingErr != nil {
 			logger.Printf("warning: initial PostgreSQL ping failed (%v); /health/ready will retry on requests", pingErr)
@@ -60,10 +63,18 @@ func main() {
 		authenticator = authSvc
 	}
 
+	urlValidator := security.NewURLValidator()
+	appSvc := service.NewApplicationService(appRepo, urlValidator)
+	appHandler := handlers.NewApplicationHandler(appSvc)
+
 	healthService := service.NewHealthServiceWithDeps(cfg.ServiceName, dbPinger, nil)
-	healthHandler := handlers.NewHealthHandler(healthService)
-	readyHandler := handlers.NewReadyHandler(healthService)
-	router := routes.NewRouterWithAuth(healthHandler, readyHandler, authHandler, authenticator, cfg, logger)
+	router := routes.NewRouterWithDeps(routes.RouterDeps{
+		Health:        handlers.NewHealthHandler(healthService),
+		Ready:         handlers.NewReadyHandler(healthService),
+		Auth:          authHandler,
+		Applications:  appHandler,
+		Authenticator: authenticator,
+	}, cfg, logger)
 
 	server := &http.Server{
 		Addr:              ":" + cfg.Port,

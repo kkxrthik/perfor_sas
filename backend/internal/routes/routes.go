@@ -9,6 +9,15 @@ import (
 	"github.com/kkxrthik/perfor_sas/backend/internal/middleware"
 )
 
+// RouterDeps bundles optional route handlers and auth middleware dependencies.
+type RouterDeps struct {
+	Health        *handlers.HealthHandler
+	Ready         *handlers.ReadyHandler
+	Auth          *handlers.AuthHandler
+	Applications  *handlers.ApplicationHandler
+	Authenticator middleware.TokenAuthenticator
+}
+
 // NewRouter registers health routes and wraps them with core middleware.
 func NewRouter(
 	healthHandler *handlers.HealthHandler,
@@ -16,7 +25,10 @@ func NewRouter(
 	cfg config.Config,
 	logger *log.Logger,
 ) http.Handler {
-	return NewRouterWithAuth(healthHandler, readyHandler, nil, nil, cfg, logger)
+	return NewRouterWithDeps(RouterDeps{
+		Health: healthHandler,
+		Ready:  readyHandler,
+	}, cfg, logger)
 }
 
 // NewRouterWithAuth registers health and authentication routes with middleware.
@@ -28,18 +40,44 @@ func NewRouterWithAuth(
 	cfg config.Config,
 	logger *log.Logger,
 ) http.Handler {
+	return NewRouterWithDeps(RouterDeps{
+		Health:        healthHandler,
+		Ready:         readyHandler,
+		Auth:          authHandler,
+		Authenticator: authenticator,
+	}, cfg, logger)
+}
+
+// NewRouterWithDeps registers all configured HTTP routes and wraps them with core middleware.
+func NewRouterWithDeps(deps RouterDeps, cfg config.Config, logger *log.Logger) http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("GET /health", healthHandler)
-	if readyHandler != nil {
-		mux.Handle("GET /health/ready", readyHandler)
+	if deps.Health != nil {
+		mux.Handle("GET /health", deps.Health)
+	}
+	if deps.Ready != nil {
+		mux.Handle("GET /health/ready", deps.Ready)
 	}
 
-	if authHandler != nil {
-		requireAuth := middleware.RequireAuth(authenticator)
-		mux.HandleFunc("POST /api/auth/register", authHandler.Register)
-		mux.HandleFunc("POST /api/auth/login", authHandler.Login)
-		mux.Handle("POST /api/auth/logout", requireAuth(http.HandlerFunc(authHandler.Logout)))
-		mux.Handle("GET /api/auth/me", requireAuth(http.HandlerFunc(authHandler.Me)))
+	requireAuth := middleware.RequireAuth(deps.Authenticator)
+
+	if deps.Auth != nil {
+		mux.HandleFunc("POST /api/auth/register", deps.Auth.Register)
+		mux.HandleFunc("POST /api/auth/login", deps.Auth.Login)
+		mux.Handle("POST /api/auth/logout", requireAuth(http.HandlerFunc(deps.Auth.Logout)))
+		mux.Handle("GET /api/auth/me", requireAuth(http.HandlerFunc(deps.Auth.Me)))
+	}
+
+	if deps.Applications != nil {
+		mux.Handle("POST /api/applications", requireAuth(http.HandlerFunc(deps.Applications.CreateApplication)))
+		mux.Handle("GET /api/applications", requireAuth(http.HandlerFunc(deps.Applications.ListApplications)))
+		mux.Handle("GET /api/applications/{id}", requireAuth(http.HandlerFunc(deps.Applications.GetApplication)))
+		mux.Handle("PUT /api/applications/{id}", requireAuth(http.HandlerFunc(deps.Applications.UpdateApplication)))
+		mux.Handle("DELETE /api/applications/{id}", requireAuth(http.HandlerFunc(deps.Applications.DeleteApplication)))
+
+		mux.Handle("POST /api/applications/{id}/endpoints", requireAuth(http.HandlerFunc(deps.Applications.RegisterEndpoint)))
+		mux.Handle("GET /api/applications/{id}/endpoints", requireAuth(http.HandlerFunc(deps.Applications.ListEndpoints)))
+		mux.Handle("PUT /api/endpoints/{id}", requireAuth(http.HandlerFunc(deps.Applications.UpdateEndpoint)))
+		mux.Handle("DELETE /api/endpoints/{id}", requireAuth(http.HandlerFunc(deps.Applications.DeleteEndpoint)))
 	}
 
 	return middleware.Chain(

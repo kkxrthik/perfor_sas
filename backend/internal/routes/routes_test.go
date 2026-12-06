@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/kkxrthik/perfor_sas/backend/internal/handlers"
 	"github.com/kkxrthik/perfor_sas/backend/internal/models"
 	"github.com/kkxrthik/perfor_sas/backend/internal/repository"
+	"github.com/kkxrthik/perfor_sas/backend/internal/security"
 	"github.com/kkxrthik/perfor_sas/backend/internal/service"
 )
 
@@ -331,5 +333,292 @@ func TestRouterAuthFlow(t *testing.T) {
 	router.ServeHTTP(meAfterLogoutRec, meAfterLogout)
 	if meAfterLogoutRec.Code != http.StatusUnauthorized {
 		t.Fatalf("GET /api/auth/me after logout = %d, want %d", meAfterLogoutRec.Code, http.StatusUnauthorized)
+	}
+}
+
+type inMemoryAppRepo struct {
+	mu        sync.RWMutex
+	apps      map[string]models.Application
+	endpoints map[string]models.Endpoint
+}
+
+func newInMemoryAppRepo() *inMemoryAppRepo {
+	return &inMemoryAppRepo{
+		apps:      make(map[string]models.Application),
+		endpoints: make(map[string]models.Endpoint),
+	}
+}
+
+func (m *inMemoryAppRepo) CreateApplication(_ context.Context, app models.Application) (models.Application, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	app.CreatedAt = now
+	app.UpdatedAt = now
+	m.apps[app.ID] = app
+	return app, nil
+}
+
+func (m *inMemoryAppRepo) ListApplicationsByUser(_ context.Context, userID string) ([]models.Application, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	res := make([]models.Application, 0)
+	for _, app := range m.apps {
+		if app.UserID == userID {
+			res = append(res, app)
+		}
+	}
+	return res, nil
+}
+
+func (m *inMemoryAppRepo) GetApplicationByID(_ context.Context, id string) (models.Application, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	app, ok := m.apps[id]
+	if !ok {
+		return models.Application{}, repository.ErrApplicationNotFound
+	}
+	return app, nil
+}
+
+func (m *inMemoryAppRepo) UpdateApplication(_ context.Context, app models.Application) (models.Application, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	existing, ok := m.apps[app.ID]
+	if !ok || existing.UserID != app.UserID {
+		return models.Application{}, repository.ErrApplicationNotFound
+	}
+	existing.ApplicationName = app.ApplicationName
+	existing.Description = app.Description
+	existing.UpdatedAt = time.Now().UTC()
+	m.apps[app.ID] = existing
+	return existing, nil
+}
+
+func (m *inMemoryAppRepo) DeleteApplication(_ context.Context, id, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	existing, ok := m.apps[id]
+	if !ok || existing.UserID != userID {
+		return repository.ErrApplicationNotFound
+	}
+	delete(m.apps, id)
+	return nil
+}
+
+func (m *inMemoryAppRepo) CreateEndpoint(_ context.Context, endpoint models.Endpoint) (models.Endpoint, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	endpoint.CreatedAt = now
+	endpoint.UpdatedAt = now
+	m.endpoints[endpoint.ID] = endpoint
+	return endpoint, nil
+}
+
+func (m *inMemoryAppRepo) ListEndpointsByApplication(_ context.Context, applicationID string) ([]models.Endpoint, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	res := make([]models.Endpoint, 0)
+	for _, ep := range m.endpoints {
+		if ep.ApplicationID == applicationID {
+			res = append(res, ep)
+		}
+	}
+	return res, nil
+}
+
+func (m *inMemoryAppRepo) GetEndpointWithOwner(_ context.Context, endpointID string) (models.Endpoint, string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	ep, ok := m.endpoints[endpointID]
+	if !ok {
+		return models.Endpoint{}, "", repository.ErrEndpointNotFound
+	}
+	app, ok := m.apps[ep.ApplicationID]
+	if !ok {
+		return models.Endpoint{}, "", repository.ErrEndpointNotFound
+	}
+	return ep, app.UserID, nil
+}
+
+func (m *inMemoryAppRepo) UpdateEndpoint(_ context.Context, endpoint models.Endpoint) (models.Endpoint, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	existing, ok := m.endpoints[endpoint.ID]
+	if !ok {
+		return models.Endpoint{}, repository.ErrEndpointNotFound
+	}
+	existing.EndpointURL = endpoint.EndpointURL
+	existing.HTTPMethod = endpoint.HTTPMethod
+	existing.AuthType = endpoint.AuthType
+	existing.UpdatedAt = time.Now().UTC()
+	m.endpoints[endpoint.ID] = existing
+	return existing, nil
+}
+
+func (m *inMemoryAppRepo) DeleteEndpoint(_ context.Context, endpointID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.endpoints[endpointID]; !ok {
+		return repository.ErrEndpointNotFound
+	}
+	delete(m.endpoints, endpointID)
+	return nil
+}
+
+type stubIPResolver struct {
+	ips map[string][]net.IPAddr
+}
+
+func (s *stubIPResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, error) {
+	res, ok := s.ips[host]
+	if !ok {
+		return nil, errors.New("host not found")
+	}
+	return res, nil
+}
+
+func TestRouterApplicationsAndOwnership(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := log.New(&logBuf, "", 0)
+
+	healthSvc := service.NewHealthServiceWithDeps("pertaas-backend", stubDBPinger{}, nil)
+	authSvc, err := service.NewAuthService(newInMemoryUserRepo(), config.AuthConfig{
+		JWTSecret:  "0123456789abcdef0123456789abcdef",
+		JWTExpiry:  time.Hour,
+		JWTIssuer:  "pertaas-test",
+		BcryptCost: bcrypt.MinCost,
+	})
+	if err != nil {
+		t.Fatalf("NewAuthService() unexpected error: %v", err)
+	}
+
+	validator := security.NewURLValidatorWithResolver(&stubIPResolver{
+		ips: map[string][]net.IPAddr{
+			"api.example.com": {{IP: net.ParseIP("93.184.216.34")}},
+		},
+	}, time.Second)
+	appSvc := service.NewApplicationService(newInMemoryAppRepo(), validator)
+
+	router := NewRouterWithDeps(RouterDeps{
+		Health:        handlers.NewHealthHandler(healthSvc),
+		Ready:         handlers.NewReadyHandler(healthSvc),
+		Auth:          handlers.NewAuthHandler(authSvc),
+		Applications:  handlers.NewApplicationHandler(appSvc),
+		Authenticator: authSvc,
+	}, config.Config{
+		ServiceName:        "pertaas-backend",
+		CORSAllowedOrigins: []string{"http://localhost:5173"},
+	}, logger)
+
+	registerUser := func(email string) string {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPost,
+			"/api/auth/register",
+			bytes.NewBufferString(`{"name":"User","email":"`+email+`","password":"Password123!"}`),
+		))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("register %s status = %d: %s", email, rec.Code, rec.Body.String())
+		}
+		var res service.AuthResult
+		_ = json.NewDecoder(rec.Body).Decode(&res)
+		return res.Token
+	}
+
+	tokenA := registerUser("owner@example.com")
+	tokenB := registerUser("other@example.com")
+
+	doReq := func(method, path, token, body string) *httptest.ResponseRecorder {
+		var bodyReader *bytes.Buffer
+		if body != "" {
+			bodyReader = bytes.NewBufferString(body)
+		} else {
+			bodyReader = &bytes.Buffer{}
+		}
+		req := httptest.NewRequest(method, path, bodyReader)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Unauthenticated request rejected
+	if rec := doReq(http.MethodGet, "/api/applications", "", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /api/applications = %d, want 401", rec.Code)
+	}
+
+	// User A creates application
+	createAppRec := doReq(http.MethodPost, "/api/applications", tokenA, `{"application_name":"Billing Service","description":"Handles invoices"}`)
+	if createAppRec.Code != http.StatusCreated {
+		t.Fatalf("create app = %d: %s", createAppRec.Code, createAppRec.Body.String())
+	}
+	var createAppBody map[string]models.Application
+	_ = json.NewDecoder(createAppRec.Body).Decode(&createAppBody)
+	appID := createAppBody["application"].ID
+
+	// User A registers a valid endpoint
+	createEpRec := doReq(http.MethodPost, "/api/applications/"+appID+"/endpoints", tokenA, `{"endpoint_url":"https://api.example.com/v1/invoices","http_method":"POST","auth_type":"bearer"}`)
+	if createEpRec.Code != http.StatusCreated {
+		t.Fatalf("create endpoint = %d: %s", createEpRec.Code, createEpRec.Body.String())
+	}
+	var createEpBody map[string]models.Endpoint
+	_ = json.NewDecoder(createEpRec.Body).Decode(&createEpBody)
+	endpointID := createEpBody["endpoint"].ID
+
+	// SSRF URL blocked
+	if rec := doReq(http.MethodPost, "/api/applications/"+appID+"/endpoints", tokenA, `{"endpoint_url":"http://169.254.169.254/latest/meta-data/","http_method":"GET","auth_type":"none"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("SSRF endpoint = %d, want 400", rec.Code)
+	}
+
+	// User B cannot access or mutate User A's application or endpoint
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/api/applications/" + appID, ""},
+		{http.MethodPut, "/api/applications/" + appID, `{"application_name":"Hijacked","description":""}`},
+		{http.MethodDelete, "/api/applications/" + appID, ""},
+		{http.MethodPost, "/api/applications/" + appID + "/endpoints", `{"endpoint_url":"https://api.example.com/x","http_method":"GET","auth_type":"none"}`},
+		{http.MethodGet, "/api/applications/" + appID + "/endpoints", ""},
+		{http.MethodPut, "/api/endpoints/" + endpointID, `{"endpoint_url":"https://api.example.com/y","http_method":"GET","auth_type":"none"}`},
+		{http.MethodDelete, "/api/endpoints/" + endpointID, ""},
+	} {
+		rec := doReq(tc.method, tc.path, tokenB, tc.body)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("User B %s %s = %d, want 403 (%s)", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// User B list applications does not include User A's app
+	listBRec := doReq(http.MethodGet, "/api/applications", tokenB, "")
+	if listBRec.Code != http.StatusOK {
+		t.Fatalf("User B list apps = %d", listBRec.Code)
+	}
+	var listBBody map[string][]models.Application
+	_ = json.NewDecoder(listBRec.Body).Decode(&listBBody)
+	if len(listBBody["applications"]) != 0 {
+		t.Fatalf("expected 0 apps for User B, got %d", len(listBBody["applications"]))
+	}
+
+	// User A views details, updates, and deletes endpoint and application
+	if rec := doReq(http.MethodGet, "/api/applications/"+appID, tokenA, ""); rec.Code != http.StatusOK {
+		t.Fatalf("User A get app details = %d", rec.Code)
+	}
+	if rec := doReq(http.MethodPut, "/api/applications/"+appID, tokenA, `{"application_name":"Billing v2","description":"Updated"}`); rec.Code != http.StatusOK {
+		t.Fatalf("User A update app = %d", rec.Code)
+	}
+	if rec := doReq(http.MethodPut, "/api/endpoints/"+endpointID, tokenA, `{"endpoint_url":"https://api.example.com/v2/invoices","http_method":"PATCH","auth_type":"api_key"}`); rec.Code != http.StatusOK {
+		t.Fatalf("User A update endpoint = %d", rec.Code)
+	}
+	if rec := doReq(http.MethodDelete, "/api/endpoints/"+endpointID, tokenA, ""); rec.Code != http.StatusOK {
+		t.Fatalf("User A delete endpoint = %d", rec.Code)
+	}
+	if rec := doReq(http.MethodDelete, "/api/applications/"+appID, tokenA, ""); rec.Code != http.StatusOK {
+		t.Fatalf("User A delete app = %d", rec.Code)
 	}
 }
