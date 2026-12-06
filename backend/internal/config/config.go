@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -22,6 +23,42 @@ type Config struct {
 	IdleTimeout        time.Duration
 	ShutdownTimeout    time.Duration
 	DB                 DatabaseConfig
+	Auth               AuthConfig
+}
+
+// AuthConfig holds JWT signing and password hashing settings.
+type AuthConfig struct {
+	JWTSecret  string
+	JWTExpiry  time.Duration
+	JWTIssuer  string
+	BcryptCost int
+}
+
+// Validate checks that authentication configuration is safe to use.
+func (a AuthConfig) Validate() error {
+	if strings.TrimSpace(a.JWTSecret) == "" {
+		return errors.New("JWT_SECRET must be set")
+	}
+	if len(a.JWTSecret) < 32 {
+		return errors.New("JWT_SECRET must be at least 32 characters")
+	}
+	if a.JWTExpiry <= 0 {
+		return errors.New("JWT_EXPIRY must be positive")
+	}
+	return nil
+}
+
+// String redacts sensitive JWT signing material.
+func (a AuthConfig) String() string {
+	return fmt.Sprintf(
+		"AuthConfig{JWTSecret:[REDACTED] JWTExpiry:%s JWTIssuer:%s BcryptCost:%d}",
+		a.JWTExpiry, a.JWTIssuer, a.BcryptCost,
+	)
+}
+
+// GoString implements fmt.GoStringer to ensure %#v never leaks secrets.
+func (a AuthConfig) GoString() string {
+	return a.String()
 }
 
 // DatabaseConfig holds PostgreSQL connection and pool settings.
@@ -71,6 +108,11 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	authCfg, err := loadAuthConfig()
+	if err != nil {
+		return Config{}, err
+	}
+
 	origins := parseCSV(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:5173"))
 
 	return Config{
@@ -84,6 +126,29 @@ func Load() (Config, error) {
 		IdleTimeout:        idleTimeout,
 		ShutdownTimeout:    shutdownTimeout,
 		DB:                 dbCfg,
+		Auth:               authCfg,
+	}, nil
+}
+
+func loadAuthConfig() (AuthConfig, error) {
+	expiry, err := getDurationEnv("JWT_EXPIRY", 24*time.Hour)
+	if err != nil {
+		return AuthConfig{}, fmt.Errorf("invalid JWT_EXPIRY: %w", err)
+	}
+
+	bcryptCost, err := getIntEnv("BCRYPT_COST", 12, 4)
+	if err != nil {
+		return AuthConfig{}, fmt.Errorf("invalid BCRYPT_COST: %w", err)
+	}
+	if bcryptCost > 31 {
+		return AuthConfig{}, fmt.Errorf("invalid BCRYPT_COST: value must be <= 31, got %d", bcryptCost)
+	}
+
+	return AuthConfig{
+		JWTSecret:  os.Getenv("JWT_SECRET"),
+		JWTExpiry:  expiry,
+		JWTIssuer:  getEnv("JWT_ISSUER", "pertaas"),
+		BcryptCost: bcryptCost,
 	}, nil
 }
 

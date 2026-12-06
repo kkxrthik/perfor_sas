@@ -167,3 +167,25 @@ func TestLoadValidationErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestAuthConfigValidationAndRedaction(t *testing.T) {
+	authCfg := AuthConfig{
+		JWTSecret:  "super-secret-jwt-signing-key-32-chars",
+		JWTExpiry:  12 * time.Hour,
+		JWTIssuer:  "pertaas",
+		BcryptCost: 12,
+	}
+
+	if err := authCfg.Validate(); err != nil {
+		t.Fatalf("AuthConfig.Validate() unexpected error: %v", err)
+	}
+
+	formatted := fmt.Sprintf("%v %#v", authCfg, authCfg)
+	if strings.Contains(formatted, "super-secret-jwt-signing-key-32-chars") {
+		t.Fatalf("AuthConfig formatting leaked JWT secret: %s", formatted)
+	}
+
+	if err := (AuthConfig{JWTSecret: "too-short", JWTExpiry: time.Hour}).Validate(); err == nil {
+		t.Fatal("expected error for short JWT_SECRET")
+	}
+}
