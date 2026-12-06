@@ -407,13 +407,15 @@ func TestWorkerEndToEndWithPostgresAndRealK6(t *testing.T) {
 			return "/mnt/" + strings.ToLower(string(vol[0])) + filepath.ToSlash(abs[len(vol):])
 		}
 		pyScript := fmt.Sprintf(`
-import http.server, socketserver
+import http.server, socketserver, threading
 PORT_PATH = %q
 HITS_PATH = %q
+LOCK = threading.Lock()
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        with open(HITS_PATH, "a") as f:
-            f.write("1\n")
+        with LOCK:
+            with open(HITS_PATH, "a") as f:
+                f.write("1\n")
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b'{"ok":true}')
@@ -534,5 +536,41 @@ srv.serve_forever()
 	observedHits := getHits()
 	if saved.Status != models.JobStatusCompleted || observedHits == 0 || !strings.Contains(saved.Stdout, "http_reqs") || !strings.Contains(saved.Stdout, "checks_succeeded...: 100.00%") {
 		t.Fatalf("unexpected saved result: status=%s hits=%d stdout=\n%s", saved.Status, observedHits, saved.Stdout)
+	}
+
+	resultRepo := repository.NewPostgresTestResultRepository(db.SQL())
+	w := NewWorker(jobRepo, cfgSvc, nil, runner, cfg.TestLimits, time.Second, nil)
+	w.SetResultRepository(resultRepo)
+	w.persistParsedMetrics(ctx, saved, res)
+	// Calling persistParsedMetrics a second time must not insert a duplicate result.
+	w.persistParsedMetrics(ctx, saved, res)
+
+	resultSvc := service.NewTestResultService(jobRepo, resultRepo)
+	gotResp, err := resultSvc.GetResultsByJob(ctx, userID, claimed.ID)
+	if err != nil {
+		t.Fatalf("GetResultsByJob() error: %v", err)
+	}
+	r := gotResp.Results
+	if !gotResp.ExecutionSucceeded || !gotResp.ThresholdsPassed {
+		t.Fatalf("expected execution_succeeded and thresholds_passed, got %+v", gotResp)
+	}
+	if r.TotalRequests != observedHits || r.SuccessfulRequests != observedHits || r.FailedRequests != 0 {
+		t.Fatalf("saved request counts (%+v) do not match controlled server hits (%d)", r, observedHits)
+	}
+	stdoutMetrics, parseErr := k6runner.ParseMetrics(nil, saved.Stdout, 0)
+	if parseErr != nil {
+		t.Fatalf("ParseMetrics(stdout) error: %v", parseErr)
+	}
+	if r.TotalRequests != stdoutMetrics.TotalRequests || r.TotalIterations != stdoutMetrics.TotalIterations {
+		t.Fatalf("saved metrics (%+v) do not match k6 stdout metrics (%+v)", r, stdoutMetrics)
+	}
+	if r.TotalIterations != observedHits || r.ActualVirtualUsers != 2 || r.RequestsPerSecond <= 0 {
+		t.Fatalf("unexpected throughput/iterations/VUs in saved metrics: %+v", r)
+	}
+	if r.AverageLatency <= 0 || r.MaxLatency < r.MinLatency || r.P95Latency < r.P90Latency || r.P99Latency < r.P95Latency {
+		t.Fatalf("unexpected latency percentiles in saved metrics: %+v", r)
+	}
+	if r.TestStartedAt.IsZero() || r.TestEndedAt.Before(r.TestStartedAt) {
+		t.Fatalf("invalid test start/end timestamps: start=%v end=%v", r.TestStartedAt, r.TestEndedAt)
 	}
 }

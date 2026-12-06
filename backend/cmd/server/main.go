@@ -39,6 +39,7 @@ func main() {
 	var appRepo repository.ApplicationRepository
 	var testConfigRepo repository.TestConfigRepository
 	var testJobRepo repository.TestJobRepository
+	var testResultRepo repository.TestResultRepository
 	db, err := database.OpenPool(cfg.DB)
 	if err != nil {
 		logger.Printf("warning: PostgreSQL pool not initialized (%v); /health/ready will report unavailable", err)
@@ -53,6 +54,7 @@ func main() {
 		appRepo = repository.NewPostgresApplicationRepository(db.SQL())
 		testConfigRepo = repository.NewPostgresTestConfigRepository(db.SQL())
 		testJobRepo = repository.NewPostgresTestJobRepository(db.SQL())
+		testResultRepo = repository.NewPostgresTestResultRepository(db.SQL())
 
 		if pingErr := db.Ping(context.Background()); pingErr != nil {
 			logger.Printf("warning: initial PostgreSQL ping failed (%v); /health/ready will retry on requests", pingErr)
@@ -84,10 +86,14 @@ func main() {
 	testJobSvc := service.NewTestJobService(testJobRepo, appRepo, testConfigSvc, cfg.TestLimits)
 	testJobHandler := handlers.NewTestJobHandler(testJobSvc)
 
+	testResultSvc := service.NewTestResultService(testJobRepo, testResultRepo)
+	testResultHandler := handlers.NewTestResultHandler(testResultSvc)
+
 	var execWorker *worker.Worker
 	if testJobRepo != nil && cfg.K6.WorkerEnabled {
 		runner := k6runner.NewRunner(cfg.K6)
 		execWorker = worker.NewWorker(testJobRepo, testConfigSvc, urlValidator, runner, cfg.TestLimits, cfg.K6.WorkerPollInterval, logger)
+		execWorker.SetResultRepository(testResultRepo)
 		testJobSvc.SetExecutionHooks(execWorker)
 	}
 
@@ -99,6 +105,7 @@ func main() {
 		Applications:  appHandler,
 		TestConfigs:   testConfigHandler,
 		TestJobs:      testJobHandler,
+		TestResults:   testResultHandler,
 		Authenticator: authenticator,
 	}, cfg, logger)
 

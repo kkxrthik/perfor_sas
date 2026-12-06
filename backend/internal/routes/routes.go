@@ -17,6 +17,7 @@ type RouterDeps struct {
 	Applications  *handlers.ApplicationHandler
 	TestConfigs   *handlers.TestConfigHandler
 	TestJobs      *handlers.TestJobHandler
+	TestResults   *handlers.TestResultHandler
 	Authenticator middleware.TokenAuthenticator
 }
 
@@ -97,6 +98,10 @@ func NewRouterWithDeps(deps RouterDeps, cfg config.Config, logger *log.Logger) h
 		mux.Handle("GET /api/tests", requireAuth(http.HandlerFunc(deps.TestJobs.List)))
 		mux.Handle("GET /api/tests/{id}", requireAuth(http.HandlerFunc(deps.TestJobs.Get)))
 		mux.Handle("POST /api/tests/{id}/stop", requireAuth(http.HandlerFunc(deps.TestJobs.Stop)))
+	}
+
+	if deps.TestResults != nil {
+		mux.Handle("GET /api/tests/{id}/results", requireAuth(http.HandlerFunc(deps.TestResults.GetByJob)))
 	}
 
 	return middleware.Chain(

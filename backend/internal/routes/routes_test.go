@@ -1051,3 +1051,131 @@ func TestRouterTestJobsLifecycleAndOwnership(t *testing.T) {
 		t.Fatalf("re-stop cancelled job = %d, want 409", rec.Code)
 	}
 }
+
+type inMemoryTestResultRepo struct {
+	byJob map[string]models.TestResult
+}
+
+func newInMemoryTestResultRepo() *inMemoryTestResultRepo {
+	return &inMemoryTestResultRepo{byJob: make(map[string]models.TestResult)}
+}
+
+func (m *inMemoryTestResultRepo) CreateIfAbsent(_ context.Context, res models.TestResult) (models.TestResult, bool, error) {
+	if existing, exists := m.byJob[res.JobID]; exists {
+		return existing, false, nil
+	}
+	res.CreatedAt = time.Now().UTC()
+	m.byJob[res.JobID] = res
+	return res, true, nil
+}
+
+func (m *inMemoryTestResultRepo) GetByJobID(_ context.Context, jobID string) (models.TestResult, error) {
+	res, ok := m.byJob[jobID]
+	if !ok {
+		return models.TestResult{}, repository.ErrTestResultNotFound
+	}
+	return res, nil
+}
+
+func TestRouterTestResultsEndpoint(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := log.New(&logBuf, "", 0)
+
+	healthSvc := service.NewHealthServiceWithDeps("pertaas-backend", stubDBPinger{}, nil)
+	authSvc, _ := service.NewAuthService(newInMemoryUserRepo(), config.AuthConfig{
+		JWTSecret:  "0123456789abcdef0123456789abcdef",
+		JWTExpiry:  time.Hour,
+		JWTIssuer:  "pertaas-test",
+		BcryptCost: bcrypt.MinCost,
+	})
+	validator := security.NewURLValidatorWithResolver(&stubIPResolver{
+		ips: map[string][]net.IPAddr{"test.k6.io": {{IP: net.ParseIP("93.184.216.34")}}},
+	}, time.Second)
+	limits := config.TestLimitsConfig{
+		MaxVirtualUsers: 50, MaxTestDurationSeconds: 120, MaxRequestTimeoutSeconds: 30, MaxRequestSizeBytes: 4096, MaxActiveJobsPerUser: 5,
+	}
+	tcSvc := service.NewTestConfigService(newInMemoryTestConfigRepo(), validator, nil, limits)
+	jobRepo := newInMemoryTestJobRepo()
+	resRepo := newInMemoryTestResultRepo()
+	jobSvc := service.NewTestJobService(jobRepo, newInMemoryAppRepo(), tcSvc, limits)
+	resSvc := service.NewTestResultService(jobRepo, resRepo)
+
+	router := NewRouterWithDeps(RouterDeps{
+		Health:        handlers.NewHealthHandler(healthSvc),
+		Ready:         handlers.NewReadyHandler(healthSvc),
+		Auth:          handlers.NewAuthHandler(authSvc),
+		TestJobs:      handlers.NewTestJobHandler(jobSvc),
+		TestResults:   handlers.NewTestResultHandler(resSvc),
+		Authenticator: authSvc,
+	}, config.Config{ServiceName: "pertaas-backend", CORSAllowedOrigins: []string{"http://localhost:5173"}}, logger)
+
+	reg := func(email string) string {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/register", bytes.NewBufferString(`{"name":"Tester","email":"`+email+`","password":"Password123!"}`)))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("register %s = %d: %s", email, rec.Code, rec.Body.String())
+		}
+		var res service.AuthResult
+		_ = json.NewDecoder(rec.Body).Decode(&res)
+		return res.Token
+	}
+	tokenA := reg("resa@example.com")
+	tokenB := reg("resb@example.com")
+
+	subReq := httptest.NewRequest(http.MethodPost, "/api/tests", bytes.NewBufferString(`{"url":"https://test.k6.io","method":"GET","virtual_users":5,"duration_seconds":10,"timeout_seconds":5}`))
+	subReq.Header.Set("Authorization", "Bearer "+tokenA)
+	subRec := httptest.NewRecorder()
+	router.ServeHTTP(subRec, subReq)
+	if subRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/tests = %d: %s", subRec.Code, subRec.Body.String())
+	}
+	var subBody map[string]models.TestJob
+	_ = json.NewDecoder(subRec.Body).Decode(&subBody)
+	jobID := subBody["job"].ID
+
+	// No results yet -> 404
+	r1 := httptest.NewRequest(http.MethodGet, "/api/tests/"+jobID+"/results", nil)
+	r1.Header.Set("Authorization", "Bearer "+tokenA)
+	rec1 := httptest.NewRecorder()
+	router.ServeHTTP(rec1, r1)
+	if rec1.Code != http.StatusNotFound {
+		t.Fatalf("GET results before completion = %d, want 404", rec1.Code)
+	}
+
+	// Complete job & store result
+	_, _ = jobRepo.TransitionStatus(context.Background(), jobID, models.JobStatusQueued, models.JobStatusRunning, "")
+	_, _ = jobRepo.TransitionStatus(context.Background(), jobID, models.JobStatusRunning, models.JobStatusCompleted, "")
+	_, _, _ = resRepo.CreateIfAbsent(context.Background(), models.TestResult{
+		ID:                 "res-1",
+		JobID:              jobID,
+		TotalRequests:      42,
+		SuccessfulRequests: 42,
+		P95Latency:         12.3,
+		ThresholdsPassed:   true,
+		TestStartedAt:      time.Now().UTC(),
+		TestEndedAt:        time.Now().UTC(),
+	})
+
+	// Non-owner -> 403
+	rB := httptest.NewRequest(http.MethodGet, "/api/tests/"+jobID+"/results", nil)
+	rB.Header.Set("Authorization", "Bearer "+tokenB)
+	recB := httptest.NewRecorder()
+	router.ServeHTTP(recB, rB)
+	if recB.Code != http.StatusForbidden {
+		t.Fatalf("User B GET results = %d, want 403", recB.Code)
+	}
+
+	// Owner -> 200
+	rA := httptest.NewRequest(http.MethodGet, "/api/tests/"+jobID+"/results", nil)
+	rA.Header.Set("Authorization", "Bearer "+tokenA)
+	recA := httptest.NewRecorder()
+	router.ServeHTTP(recA, rA)
+	if recA.Code != http.StatusOK {
+		t.Fatalf("User A GET results = %d: %s", recA.Code, recA.Body.String())
+	}
+	var resp service.TestResultResponse
+	_ = json.NewDecoder(recA.Body).Decode(&resp)
+	if !resp.ExecutionSucceeded || !resp.ThresholdsPassed || resp.Results.TotalRequests != 42 {
+		t.Fatalf("unexpected results payload: %+v", resp)
+	}
+}

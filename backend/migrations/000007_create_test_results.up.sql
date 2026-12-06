@@ -1,0 +1,24 @@
+CREATE TABLE IF NOT EXISTS test_results (
+    id UUID PRIMARY KEY,
+    job_id UUID NOT NULL UNIQUE REFERENCES test_jobs(id) ON DELETE CASCADE,
+    total_requests BIGINT NOT NULL DEFAULT 0,
+    successful_requests BIGINT NOT NULL DEFAULT 0,
+    failed_requests BIGINT NOT NULL DEFAULT 0,
+    average_latency DOUBLE PRECISION NOT NULL DEFAULT 0,
+    min_latency DOUBLE PRECISION NOT NULL DEFAULT 0,
+    max_latency DOUBLE PRECISION NOT NULL DEFAULT 0,
+    median_latency DOUBLE PRECISION NOT NULL DEFAULT 0,
+    p90_latency DOUBLE PRECISION NOT NULL DEFAULT 0,
+    p95_latency DOUBLE PRECISION NOT NULL DEFAULT 0,
+    p99_latency DOUBLE PRECISION NOT NULL DEFAULT 0,
+    requests_per_second DOUBLE PRECISION NOT NULL DEFAULT 0,
+    error_rate DOUBLE PRECISION NOT NULL DEFAULT 0,
+    total_iterations BIGINT NOT NULL DEFAULT 0,
+    actual_virtual_users INTEGER NOT NULL DEFAULT 0,
+    thresholds_passed BOOLEAN NOT NULL DEFAULT TRUE,
+    test_started_at TIMESTAMPTZ NOT NULL,
+    test_ended_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_test_results_job_id ON test_results (job_id);

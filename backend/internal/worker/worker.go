@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/kkxrthik/perfor_sas/backend/internal/config"
 	"github.com/kkxrthik/perfor_sas/backend/internal/k6runner"
 	"github.com/kkxrthik/perfor_sas/backend/internal/models"
@@ -26,6 +28,7 @@ type JobExecutor interface {
 // tracks active cancellations, and persists execution outputs and status updates.
 type Worker struct {
 	jobRepo      repository.TestJobRepository
+	resultRepo   repository.TestResultRepository
 	configSvc    *service.TestConfigService
 	urlValidator *security.URLValidator
 	executor     JobExecutor
@@ -38,6 +41,11 @@ type Worker struct {
 	mu            sync.Mutex
 	activeCancels map[string]context.CancelFunc
 	wg            sync.WaitGroup
+}
+
+// SetResultRepository attaches persistence for parsed k6 performance metrics.
+func (w *Worker) SetResultRepository(repo repository.TestResultRepository) {
+	w.resultRepo = repo
 }
 
 // NewWorker constructs a background test execution Worker.
@@ -226,7 +234,75 @@ func (w *Worker) executeClaimedJob(parentCtx context.Context, job models.TestJob
 		w.logger.Printf("failed to save execution result for job id=%s: %v", job.ID, err)
 		return
 	}
+
+	w.persistParsedMetrics(saveCtx, updated, res)
 	w.logger.Printf("finished job id=%s status=%s exit_code=%d", updated.ID, updated.Status, exitCode)
+}
+
+func (w *Worker) persistParsedMetrics(ctx context.Context, job models.TestJob, res k6runner.RunResult) {
+	if w.resultRepo == nil || job.Status == models.JobStatusCancelled {
+		return
+	}
+
+	parsed, err := k6runner.ParseMetrics(res.SummaryJSON, res.Stdout, res.ExitCode)
+	if err != nil {
+		w.logger.Printf("skipping metrics persistence for job id=%s: %v", job.ID, err)
+		return
+	}
+
+	if res.ThresholdsFailed {
+		parsed.ThresholdsPassed = false
+	}
+
+	actualVUs := parsed.ActualVirtualUsers
+	if actualVUs <= 0 {
+		actualVUs = job.Configuration.VirtualUsers
+	}
+
+	startedAt := res.StartedAt
+	if startedAt.IsZero() {
+		if job.StartedAt != nil {
+			startedAt = job.StartedAt.UTC()
+		} else {
+			startedAt = job.CreatedAt.UTC()
+		}
+	}
+	endedAt := res.EndedAt
+	if endedAt.IsZero() {
+		if job.CompletedAt != nil {
+			endedAt = job.CompletedAt.UTC()
+		} else {
+			endedAt = time.Now().UTC()
+		}
+	}
+
+	result := models.TestResult{
+		ID:                 uuid.NewString(),
+		JobID:              job.ID,
+		TotalRequests:      parsed.TotalRequests,
+		SuccessfulRequests: parsed.SuccessfulRequests,
+		FailedRequests:     parsed.FailedRequests,
+		AverageLatency:     parsed.AverageLatency,
+		MinLatency:         parsed.MinLatency,
+		MaxLatency:         parsed.MaxLatency,
+		MedianLatency:      parsed.MedianLatency,
+		P90Latency:         parsed.P90Latency,
+		P95Latency:         parsed.P95Latency,
+		P99Latency:         parsed.P99Latency,
+		RequestsPerSecond:  parsed.RequestsPerSecond,
+		ErrorRate:          parsed.ErrorRate,
+		TotalIterations:    parsed.TotalIterations,
+		ActualVirtualUsers: actualVUs,
+		ThresholdsPassed:   parsed.ThresholdsPassed,
+		TestStartedAt:      startedAt,
+		TestEndedAt:        endedAt,
+	}
+
+	if _, inserted, err := w.resultRepo.CreateIfAbsent(ctx, result); err != nil {
+		w.logger.Printf("failed to persist parsed metrics for job id=%s: %v", job.ID, err)
+	} else if !inserted {
+		w.logger.Printf("metrics already recorded for job id=%s; skipping duplicate insert", job.ID)
+	}
 }
 
 func (w *Worker) failJob(ctx context.Context, jobID string, exitCode *int, stdout, stderr, reason string) {
