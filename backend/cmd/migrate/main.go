@@ -25,6 +25,10 @@ func main() {
 	}
 	command := args[0]
 
+	if err := config.LoadDotEnv(); err != nil {
+		logger.Fatalf("failed to load .env file: %v", err)
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
 		logger.Fatalf("failed to load configuration: %v", err)
