@@ -19,10 +19,24 @@ const testResultColumns = `id, job_id, total_requests, successful_requests, fail
 	actual_virtual_users, thresholds_passed,
 	test_started_at, test_ended_at, created_at`
 
+// DashboardSummary aggregates test execution counts and average performance metrics for a user.
+type DashboardSummary struct {
+	TotalTests       int64            `json:"total_tests"`
+	CompletedTests   int64            `json:"completed_tests"`
+	FailedTests      int64            `json:"failed_tests"`
+	RunningTests     int64            `json:"running_tests"`
+	QueuedTests      int64            `json:"queued_tests"`
+	CancelledTests   int64            `json:"cancelled_tests"`
+	AverageLatency   float64          `json:"average_latency"`
+	AverageErrorRate float64          `json:"average_error_rate"`
+	RecentTests      []models.TestJob `json:"recent_tests"`
+}
+
 // TestResultRepository defines persistence operations for aggregated k6 performance metrics.
 type TestResultRepository interface {
 	CreateIfAbsent(ctx context.Context, result models.TestResult) (models.TestResult, bool, error)
 	GetByJobID(ctx context.Context, jobID string) (models.TestResult, error)
+	GetDashboardSummary(ctx context.Context, userID string) (DashboardSummary, error)
 }
 
 // PostgresTestResultRepository persists TestResult records in PostgreSQL.
@@ -101,6 +115,76 @@ func (r *PostgresTestResultRepository) GetByJobID(ctx context.Context, jobID str
 		return models.TestResult{}, fmt.Errorf("get test result: %w", err)
 	}
 	return res, nil
+}
+
+// GetDashboardSummary computes real aggregated metrics and recent activity for userID.
+func (r *PostgresTestResultRepository) GetDashboardSummary(ctx context.Context, userID string) (DashboardSummary, error) {
+	summary := DashboardSummary{
+		RecentTests: make([]models.TestJob, 0),
+	}
+
+	const countsQuery = `
+		SELECT
+			COUNT(*)::bigint AS total_tests,
+			COUNT(*) FILTER (WHERE status = 'COMPLETED')::bigint AS completed_tests,
+			COUNT(*) FILTER (WHERE status IN ('FAILED', 'TIMED_OUT'))::bigint AS failed_tests,
+			COUNT(*) FILTER (WHERE status = 'RUNNING')::bigint AS running_tests,
+			COUNT(*) FILTER (WHERE status = 'QUEUED')::bigint AS queued_tests,
+			COUNT(*) FILTER (WHERE status = 'CANCELLED')::bigint AS cancelled_tests
+		FROM test_jobs
+		WHERE user_id = $1`
+
+	if err := r.db.QueryRowContext(ctx, countsQuery, userID).Scan(
+		&summary.TotalTests,
+		&summary.CompletedTests,
+		&summary.FailedTests,
+		&summary.RunningTests,
+		&summary.QueuedTests,
+		&summary.CancelledTests,
+	); err != nil {
+		return DashboardSummary{}, fmt.Errorf("query dashboard job counts: %w", err)
+	}
+
+	const avgQuery = `
+		SELECT
+			COALESCE(AVG(tr.average_latency), 0)::double precision,
+			COALESCE(AVG(tr.error_rate), 0)::double precision
+		FROM test_results tr
+		INNER JOIN test_jobs tj ON tj.id = tr.job_id
+		WHERE tj.user_id = $1`
+
+	if err := r.db.QueryRowContext(ctx, avgQuery, userID).Scan(
+		&summary.AverageLatency,
+		&summary.AverageErrorRate,
+	); err != nil {
+		return DashboardSummary{}, fmt.Errorf("query dashboard averages: %w", err)
+	}
+
+	recentQuery := `
+		SELECT ` + testJobColumns + `
+		FROM test_jobs
+		WHERE user_id = $1
+		ORDER BY created_at DESC
+		LIMIT 5`
+
+	rows, err := r.db.QueryContext(ctx, recentQuery, userID)
+	if err != nil {
+		return DashboardSummary{}, fmt.Errorf("query recent tests: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		job, err := scanTestJobRow(rows)
+		if err != nil {
+			return DashboardSummary{}, err
+		}
+		summary.RecentTests = append(summary.RecentTests, job)
+	}
+	if err := rows.Err(); err != nil {
+		return DashboardSummary{}, fmt.Errorf("iterate recent tests: %w", err)
+	}
+
+	return summary, nil
 }
 
 func scanTestResultRow(row rowScanner) (models.TestResult, error) {

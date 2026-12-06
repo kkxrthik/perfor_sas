@@ -37,6 +37,10 @@ func (m *memoryTestResultRepo) GetByJobID(_ context.Context, jobID string) (mode
 	return res, nil
 }
 
+func (m *memoryTestResultRepo) GetDashboardSummary(_ context.Context, _ string) (repository.DashboardSummary, error) {
+	return repository.DashboardSummary{RecentTests: []models.TestJob{}}, nil
+}
+
 func TestTestResultServiceOwnershipAndThresholds(t *testing.T) {
 	jobRepo := newMemoryTestJobRepo()
 	resRepo := newMemoryTestResultRepo()

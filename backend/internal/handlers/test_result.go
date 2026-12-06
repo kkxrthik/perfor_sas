@@ -6,12 +6,14 @@ import (
 	"net/http"
 
 	"github.com/kkxrthik/perfor_sas/backend/internal/middleware"
+	"github.com/kkxrthik/perfor_sas/backend/internal/repository"
 	"github.com/kkxrthik/perfor_sas/backend/internal/service"
 )
 
 // TestResultManager defines operations required by TestResultHandler.
 type TestResultManager interface {
 	GetResultsByJob(ctx context.Context, userID, jobID string) (service.TestResultResponse, error)
+	GetDashboardSummary(ctx context.Context, userID string) (repository.DashboardSummary, error)
 }
 
 // TestResultHandler handles HTTP requests for GET /api/tests/{id}/results.
@@ -57,4 +59,28 @@ func (h *TestResultHandler) GetByJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// DashboardSummary handles GET /api/dashboard/summary.
+func (h *TestResultHandler) DashboardSummary(w http.ResponseWriter, r *http.Request) {
+	if h.results == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "test results service unavailable")
+		return
+	}
+	identity, ok := middleware.AuthIdentityFromContext(r.Context())
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	summary, err := h.results.GetDashboardSummary(r.Context(), identity.UserID)
+	if err != nil {
+		if errors.Is(err, service.ErrServiceUnavailable) {
+			writeJSONError(w, http.StatusServiceUnavailable, "test results service unavailable")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
 }

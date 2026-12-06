@@ -1,0 +1,608 @@
+import { Eye, Play, Plus, Save, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
+import { api, ApiError } from "../api/client";
+import { EmptyState, ErrorBanner, LoadingState } from "../components/StateFeedback";
+import { MethodBadge } from "../components/StatusBadge";
+import type {
+  AuthType,
+  Endpoint,
+  HttpMethod,
+  SubmitTestRequest,
+  TestAuthInput,
+  TestConfigInput,
+  TestConfiguration,
+  TestConfigurationPreview,
+} from "../types/api";
+
+interface HeaderRow {
+  id: number;
+  key: string;
+  value: string;
+}
+
+const METHODS: HttpMethod[] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+const BODY_METHODS = new Set<HttpMethod>(["POST", "PUT", "PATCH"]);
+
+export function TestConfigPage() {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const prefillEndpoint = (location.state as { endpoint?: Endpoint } | null)?.endpoint;
+
+  const [name, setName] = useState("");
+  const [endpointId, setEndpointId] = useState(prefillEndpoint?.id ?? "");
+  const [url, setUrl] = useState(prefillEndpoint?.endpoint_url ?? "");
+  const [method, setMethod] = useState<HttpMethod>(prefillEndpoint?.http_method ?? "GET");
+  const [virtualUsers, setVirtualUsers] = useState(10);
+  const [durationSeconds, setDurationSeconds] = useState(30);
+  const [timeoutSeconds, setTimeoutSeconds] = useState(10);
+  const [headers, setHeaders] = useState<HeaderRow[]>([]);
+  const [authType, setAuthType] = useState<AuthType>(prefillEndpoint?.auth_type ?? "none");
+  const [bearerToken, setBearerToken] = useState("");
+  const [apiKeyHeader, setApiKeyHeader] = useState("X-API-Key");
+  const [apiKeyValue, setApiKeyValue] = useState("");
+  const [basicUsername, setBasicUsername] = useState("");
+  const [basicPassword, setBasicPassword] = useState("");
+  const [body, setBody] = useState("");
+
+  const [preview, setPreview] = useState<TestConfigurationPreview | null>(null);
+  const [savedConfigs, setSavedConfigs] = useState<TestConfiguration[]>([]);
+  const [loadingSaved, setLoadingSaved] = useState(true);
+
+  const [formError, setFormError] = useState("");
+  const [statusMessage, setStatusMessage] = useState("");
+  const [busyAction, setBusyAction] = useState<"preview" | "save" | "run" | null>(null);
+
+  const loadSavedConfigs = useCallback(async () => {
+    setLoadingSaved(true);
+    try {
+      const res = await api.listTestConfigs();
+      setSavedConfigs(res.test_configurations ?? []);
+    } catch {
+      // Non-blocking if saved list fails initially
+    } finally {
+      setLoadingSaved(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSavedConfigs();
+  }, [loadSavedConfigs]);
+
+  const addHeaderRow = () => {
+    setHeaders((prev) => [...prev, { id: Date.now() + Math.random(), key: "", value: "" }]);
+  };
+
+  const updateHeaderRow = (id: number, field: "key" | "value", val: string) => {
+    setHeaders((prev) => prev.map((row) => (row.id === id ? { ...row, [field]: val } : row)));
+  };
+
+  const removeHeaderRow = (id: number) => {
+    setHeaders((prev) => prev.filter((row) => row.id !== id));
+  };
+
+  const buildValidatedInput = (): TestConfigInput | null => {
+    setFormError("");
+    setStatusMessage("");
+
+    const trimmedUrl = url.trim();
+    try {
+      const parsed = new URL(trimmedUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        setFormError("Target URL must use http:// or https://.");
+        return null;
+      }
+    } catch {
+      setFormError("Please enter a valid Target URL.");
+      return null;
+    }
+
+    if (!Number.isInteger(virtualUsers) || virtualUsers < 1) {
+      setFormError("Virtual users must be at least 1.");
+      return null;
+    }
+    if (!Number.isInteger(durationSeconds) || durationSeconds < 1) {
+      setFormError("Duration must be at least 1 second.");
+      return null;
+    }
+    if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1) {
+      setFormError("Request timeout must be at least 1 second.");
+      return null;
+    }
+
+    const headerMap: Record<string, string> = {};
+    for (const row of headers) {
+      const k = row.key.trim();
+      if (!k && !row.value.trim()) continue;
+      if (!k) {
+        setFormError("Header name cannot be empty when a header value is provided.");
+        return null;
+      }
+      headerMap[k] = row.value;
+    }
+
+    let auth: TestAuthInput = { type: authType };
+    if (authType === "bearer") {
+      if (!bearerToken.trim()) {
+        setFormError("Bearer token is required when Bearer auth is selected.");
+        return null;
+      }
+      auth = { type: "bearer", token: bearerToken.trim() };
+    } else if (authType === "api_key") {
+      if (!apiKeyHeader.trim() || !apiKeyValue.trim()) {
+        setFormError("Header name and API key are required for API Key authentication.");
+        return null;
+      }
+      auth = {
+        type: "api_key",
+        header_name: apiKeyHeader.trim(),
+        api_key: apiKeyValue.trim(),
+      };
+    } else if (authType === "basic") {
+      if (!basicUsername.trim() || !basicPassword) {
+        setFormError("Username and password are required for Basic authentication.");
+        return null;
+      }
+      auth = {
+        type: "basic",
+        username: basicUsername.trim(),
+        password: basicPassword,
+      };
+    }
+
+    if (body.trim() && !BODY_METHODS.has(method)) {
+      setFormError("Request body is only supported for POST, PUT, and PATCH methods.");
+      return null;
+    }
+
+    return {
+      ...(name.trim() ? { name: name.trim() } : {}),
+      url: trimmedUrl,
+      method,
+      virtual_users: virtualUsers,
+      duration_seconds: durationSeconds,
+      timeout_seconds: timeoutSeconds,
+      ...(Object.keys(headerMap).length > 0 ? { headers: headerMap } : {}),
+      auth,
+      ...(BODY_METHODS.has(method) && body ? { body } : {}),
+    };
+  };
+
+  const handlePreview = async () => {
+    const payload = buildValidatedInput();
+    if (!payload) return;
+
+    setBusyAction("preview");
+    try {
+      const res = await api.previewTestConfig(payload);
+      setPreview(res.preview);
+    } catch (err) {
+      setPreview(null);
+      setFormError(err instanceof ApiError ? err.message : "Failed to preview configuration.");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveConfig = async () => {
+    const payload = buildValidatedInput();
+    if (!payload) return;
+
+    setBusyAction("save");
+    try {
+      const res = await api.createTestConfig(payload);
+      setSavedConfigs((prev) => [res.test_configuration, ...prev]);
+      setStatusMessage("Configuration saved securely.");
+    } catch (err) {
+      setFormError(err instanceof ApiError ? err.message : "Failed to save configuration.");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRunTest = async () => {
+    const payload = buildValidatedInput();
+    if (!payload) return;
+
+    const submitPayload: SubmitTestRequest = {
+      ...payload,
+      ...(endpointId ? { endpoint_id: endpointId } : {}),
+    };
+
+    setBusyAction("run");
+    try {
+      const res = await api.submitTest(submitPayload);
+      navigate(`/tests/${res.job.id}`);
+    } catch (err) {
+      setFormError(err instanceof ApiError ? err.message : "Failed to submit test job.");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const loadIntoForm = (cfg: TestConfiguration) => {
+    setEndpointId("");
+    setName(cfg.name);
+    setUrl(cfg.url);
+    setMethod(cfg.method);
+    setVirtualUsers(cfg.virtual_users);
+    setDurationSeconds(cfg.duration_seconds);
+    setTimeoutSeconds(cfg.timeout_seconds);
+    setBody(cfg.body ?? "");
+    setAuthType(cfg.auth.type);
+    setHeaders(
+      Object.entries(cfg.headers ?? {}).map(([k, v], i) => ({
+        id: Date.now() + i,
+        key: k,
+        value: v === "********" ? "" : v,
+      })),
+    );
+    setPreview(null);
+    setStatusMessage("Loaded saved configuration. Re-enter credentials if the test uses auth secrets.");
+  };
+
+  const handleDeleteSaved = async (id: string) => {
+    try {
+      await api.deleteTestConfig(id);
+      setSavedConfigs((prev) => prev.filter((c) => c.id !== id));
+    } catch (err) {
+      setFormError(err instanceof ApiError ? err.message : "Failed to delete saved configuration.");
+    }
+  };
+
+  const bodySupported = BODY_METHODS.has(method);
+
+  return (
+    <div className="page-stack">
+      <div className="page-header">
+        <div>
+          <h1>Test Configuration</h1>
+          <p className="muted-text">
+            Validate target URLs, load parameters, headers, and credentials before launching k6
+          </p>
+        </div>
+      </div>
+
+      <section className="card">
+        <ErrorBanner message={formError} />
+        {statusMessage ? <div className="success-banner">{statusMessage}</div> : null}
+
+        <div className="form-stack">
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="tc-name">Test Name (optional)</label>
+              <input
+                id="tc-name"
+                type="text"
+                placeholder="Checkout API Stress Test"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+              />
+            </div>
+
+            <div className="field field-wide">
+              <label htmlFor="tc-url">Target URL</label>
+              <input
+                id="tc-url"
+                type="url"
+                placeholder="https://test.k6.io"
+                value={url}
+                onChange={(e) => {
+                  setUrl(e.target.value);
+                  setEndpointId("");
+                }}
+                required
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="tc-method">HTTP Method</label>
+              <select
+                id="tc-method"
+                value={method}
+                onChange={(e) => setMethod(e.target.value as HttpMethod)}
+              >
+                {METHODS.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="form-grid">
+            <div className="field">
+              <label htmlFor="tc-vus">Virtual Users</label>
+              <input
+                id="tc-vus"
+                type="number"
+                min={1}
+                value={virtualUsers}
+                onChange={(e) => setVirtualUsers(Number(e.target.value))}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="tc-duration">Duration (seconds)</label>
+              <input
+                id="tc-duration"
+                type="number"
+                min={1}
+                value={durationSeconds}
+                onChange={(e) => setDurationSeconds(Number(e.target.value))}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="tc-timeout">Request Timeout (seconds)</label>
+              <input
+                id="tc-timeout"
+                type="number"
+                min={1}
+                value={timeoutSeconds}
+                onChange={(e) => setTimeoutSeconds(Number(e.target.value))}
+              />
+            </div>
+          </div>
+
+          <div className="subpanel">
+            <div className="section-header">
+              <h3>Headers</h3>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={addHeaderRow}>
+                <Plus size={14} aria-hidden="true" />
+                <span>Add Header</span>
+              </button>
+            </div>
+            {headers.length === 0 ? (
+              <p className="muted-text">No custom headers configured.</p>
+            ) : (
+              <div className="header-rows">
+                {headers.map((row) => (
+                  <div key={row.id} className="header-row">
+                    <input
+                      type="text"
+                      placeholder="Header name (e.g. Content-Type)"
+                      value={row.key}
+                      onChange={(e) => updateHeaderRow(row.id, "key", e.target.value)}
+                    />
+                    <input
+                      type="text"
+                      placeholder="Value"
+                      value={row.value}
+                      onChange={(e) => updateHeaderRow(row.id, "value", e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm text-danger"
+                      onClick={() => removeHeaderRow(row.id)}
+                      aria-label="Remove header"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="subpanel">
+            <h3>Authentication</h3>
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="tc-auth-type">Authentication Type</label>
+                <select
+                  id="tc-auth-type"
+                  value={authType}
+                  onChange={(e) => setAuthType(e.target.value as AuthType)}
+                >
+                  <option value="none">None</option>
+                  <option value="bearer">Bearer Token</option>
+                  <option value="api_key">API Key</option>
+                  <option value="basic">Basic Auth</option>
+                </select>
+              </div>
+
+              {authType === "bearer" ? (
+                <div className="field field-wide">
+                  <label htmlFor="tc-bearer">Bearer Token</label>
+                  <input
+                    id="tc-bearer"
+                    type="password"
+                    placeholder="Enter bearer token"
+                    value={bearerToken}
+                    onChange={(e) => setBearerToken(e.target.value)}
+                  />
+                </div>
+              ) : null}
+
+              {authType === "api_key" ? (
+                <>
+                  <div className="field">
+                    <label htmlFor="tc-apikey-hdr">Header Name</label>
+                    <input
+                      id="tc-apikey-hdr"
+                      type="text"
+                      value={apiKeyHeader}
+                      onChange={(e) => setApiKeyHeader(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="tc-apikey-val">API Key</label>
+                    <input
+                      id="tc-apikey-val"
+                      type="password"
+                      placeholder="Enter API key"
+                      value={apiKeyValue}
+                      onChange={(e) => setApiKeyValue(e.target.value)}
+                    />
+                  </div>
+                </>
+              ) : null}
+
+              {authType === "basic" ? (
+                <>
+                  <div className="field">
+                    <label htmlFor="tc-basic-user">Username</label>
+                    <input
+                      id="tc-basic-user"
+                      type="text"
+                      value={basicUsername}
+                      onChange={(e) => setBasicUsername(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="tc-basic-pass">Password</label>
+                    <input
+                      id="tc-basic-pass"
+                      type="password"
+                      value={basicPassword}
+                      onChange={(e) => setBasicPassword(e.target.value)}
+                    />
+                  </div>
+                </>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="field">
+            <label htmlFor="tc-body">
+              Request Body {bodySupported ? "(JSON / payload)" : "(disabled for GET / DELETE)"}
+            </label>
+            <textarea
+              id="tc-body"
+              rows={4}
+              disabled={!bodySupported}
+              placeholder={bodySupported ? '{"example": "payload"}' : "Select POST, PUT, or PATCH to provide a request body"}
+              value={bodySupported ? body : ""}
+              onChange={(e) => setBody(e.target.value)}
+            />
+          </div>
+
+          <div className="button-row">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busyAction !== null}
+              onClick={() => void handlePreview()}
+            >
+              <Eye size={16} aria-hidden="true" />
+              <span>{busyAction === "preview" ? "Validating..." : "Preview Configuration"}</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busyAction !== null}
+              onClick={() => void handleSaveConfig()}
+            >
+              <Save size={16} aria-hidden="true" />
+              <span>{busyAction === "save" ? "Saving..." : "Save Configuration"}</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busyAction !== null}
+              onClick={() => void handleRunTest()}
+            >
+              <Play size={16} aria-hidden="true" />
+              <span>{busyAction === "run" ? "Submitting..." : "Run Performance Test"}</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {preview ? (
+        <section className="card" aria-label="Configuration preview">
+          <div className="section-header">
+            <h2>Validated Configuration Preview</h2>
+            <span className="badge badge-success">Validated</span>
+          </div>
+          <div className="preview-grid">
+            <div>
+              <span className="muted-text">Target</span>
+              <div className="cell-mono">
+                {preview.method} {preview.url}
+              </div>
+            </div>
+            <div>
+              <span className="muted-text">Load Profile</span>
+              <div>
+                {preview.virtual_users} VUs · {preview.duration_seconds}s · timeout {preview.timeout_seconds}s
+              </div>
+            </div>
+            <div>
+              <span className="muted-text">Auth</span>
+              <div>
+                {preview.auth.type} {preview.auth.has_secret ? `(${preview.auth.secret_masked})` : ""}
+              </div>
+            </div>
+            <div>
+              <span className="muted-text">Platform Limits</span>
+              <div className="cell-mono">
+                Max {preview.platform_limits.max_virtual_users} VUs · {preview.platform_limits.max_test_duration_seconds}s · {preview.platform_limits.max_request_size_bytes} B
+              </div>
+            </div>
+          </div>
+        </section>
+      ) : null}
+
+      <section className="card">
+        <h2>Saved Configurations</h2>
+        {loadingSaved ? (
+          <LoadingState message="Loading saved configurations..." />
+        ) : savedConfigs.length === 0 ? (
+          <EmptyState
+            title="No saved configurations"
+            description="Save a configuration above to reuse its target URL and load profile later."
+          />
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Name / URL</th>
+                  <th>Method</th>
+                  <th>Load</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {savedConfigs.map((cfg) => (
+                  <tr key={cfg.id}>
+                    <td>
+                      <div className="cell-title">{cfg.name}</div>
+                      <div className="cell-mono">{cfg.url}</div>
+                    </td>
+                    <td>
+                      <MethodBadge method={cfg.method} />
+                    </td>
+                    <td className="cell-mono">
+                      {cfg.virtual_users} VUs · {cfg.duration_seconds}s
+                    </td>
+                    <td>
+                      <div className="table-actions">
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => loadIntoForm(cfg)}
+                        >
+                          Load
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm text-danger"
+                          onClick={() => void handleDeleteSaved(cfg.id)}
+                          aria-label={`Delete ${cfg.name}`}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

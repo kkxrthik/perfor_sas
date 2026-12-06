@@ -73,3 +73,14 @@ func (s *TestResultService) GetResultsByJob(ctx context.Context, userID, jobID s
 		Results:            res,
 	}, nil
 }
+
+// GetDashboardSummary returns aggregated test counts, averages, and recent activity for userID.
+func (s *TestResultService) GetDashboardSummary(ctx context.Context, userID string) (repository.DashboardSummary, error) {
+	if s.resultRepo == nil {
+		return repository.DashboardSummary{}, ErrServiceUnavailable
+	}
+	if err := validateUUID(userID, "user_id"); err != nil {
+		return repository.DashboardSummary{}, err
+	}
+	return s.resultRepo.GetDashboardSummary(ctx, userID)
+}

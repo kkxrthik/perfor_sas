@@ -1077,6 +1077,10 @@ func (m *inMemoryTestResultRepo) GetByJobID(_ context.Context, jobID string) (mo
 	return res, nil
 }
 
+func (m *inMemoryTestResultRepo) GetDashboardSummary(_ context.Context, _ string) (repository.DashboardSummary, error) {
+	return repository.DashboardSummary{RecentTests: []models.TestJob{}}, nil
+}
+
 func TestRouterTestResultsEndpoint(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := log.New(&logBuf, "", 0)
@@ -1177,5 +1181,14 @@ func TestRouterTestResultsEndpoint(t *testing.T) {
 	_ = json.NewDecoder(recA.Body).Decode(&resp)
 	if !resp.ExecutionSucceeded || !resp.ThresholdsPassed || resp.Results.TotalRequests != 42 {
 		t.Fatalf("unexpected results payload: %+v", resp)
+	}
+
+	// Dashboard summary endpoint returns 200 for authenticated user
+	sumReq := httptest.NewRequest(http.MethodGet, "/api/dashboard/summary", nil)
+	sumReq.Header.Set("Authorization", "Bearer "+tokenA)
+	sumRec := httptest.NewRecorder()
+	router.ServeHTTP(sumRec, sumReq)
+	if sumRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/dashboard/summary = %d: %s", sumRec.Code, sumRec.Body.String())
 	}
 }
