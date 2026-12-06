@@ -34,6 +34,7 @@ func main() {
 	var dbPinger service.DBPinger
 	var userRepo repository.UserRepository
 	var appRepo repository.ApplicationRepository
+	var testConfigRepo repository.TestConfigRepository
 	db, err := database.OpenPool(cfg.DB)
 	if err != nil {
 		logger.Printf("warning: PostgreSQL pool not initialized (%v); /health/ready will report unavailable", err)
@@ -46,6 +47,7 @@ func main() {
 		dbPinger = db
 		userRepo = repository.NewPostgresUserRepository(db.SQL())
 		appRepo = repository.NewPostgresApplicationRepository(db.SQL())
+		testConfigRepo = repository.NewPostgresTestConfigRepository(db.SQL())
 
 		if pingErr := db.Ping(context.Background()); pingErr != nil {
 			logger.Printf("warning: initial PostgreSQL ping failed (%v); /health/ready will retry on requests", pingErr)
@@ -67,12 +69,20 @@ func main() {
 	appSvc := service.NewApplicationService(appRepo, urlValidator)
 	appHandler := handlers.NewApplicationHandler(appSvc)
 
+	secretCipher, cipherErr := security.NewSecretCipher(cfg.TestLimits.EncryptionKey)
+	if cipherErr != nil {
+		logger.Printf("warning: test configuration secret encryption not configured (%v)", cipherErr)
+	}
+	testConfigSvc := service.NewTestConfigService(testConfigRepo, urlValidator, secretCipher, cfg.TestLimits)
+	testConfigHandler := handlers.NewTestConfigHandler(testConfigSvc)
+
 	healthService := service.NewHealthServiceWithDeps(cfg.ServiceName, dbPinger, nil)
 	router := routes.NewRouterWithDeps(routes.RouterDeps{
 		Health:        handlers.NewHealthHandler(healthService),
 		Ready:         handlers.NewReadyHandler(healthService),
 		Auth:          authHandler,
 		Applications:  appHandler,
+		TestConfigs:   testConfigHandler,
 		Authenticator: authenticator,
 	}, cfg, logger)
 

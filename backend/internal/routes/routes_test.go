@@ -622,3 +622,186 @@ func TestRouterApplicationsAndOwnership(t *testing.T) {
 		t.Fatalf("User A delete app = %d", rec.Code)
 	}
 }
+
+type inMemoryTestConfigRepo struct {
+	mu    sync.RWMutex
+	items map[string]models.TestConfiguration
+}
+
+func newInMemoryTestConfigRepo() *inMemoryTestConfigRepo {
+	return &inMemoryTestConfigRepo{items: make(map[string]models.TestConfiguration)}
+}
+
+func (m *inMemoryTestConfigRepo) Create(_ context.Context, cfg models.TestConfiguration) (models.TestConfiguration, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	cfg.CreatedAt = now
+	cfg.UpdatedAt = now
+	m.items[cfg.ID] = cfg
+	return cfg, nil
+}
+
+func (m *inMemoryTestConfigRepo) ListByUser(_ context.Context, userID string) ([]models.TestConfiguration, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	res := make([]models.TestConfiguration, 0)
+	for _, item := range m.items {
+		if item.UserID == userID {
+			res = append(res, item)
+		}
+	}
+	return res, nil
+}
+
+func (m *inMemoryTestConfigRepo) GetByID(_ context.Context, id string) (models.TestConfiguration, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	item, ok := m.items[id]
+	if !ok {
+		return models.TestConfiguration{}, repository.ErrTestConfigNotFound
+	}
+	return item, nil
+}
+
+func (m *inMemoryTestConfigRepo) Update(_ context.Context, cfg models.TestConfiguration) (models.TestConfiguration, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	existing, ok := m.items[cfg.ID]
+	if !ok || existing.UserID != cfg.UserID {
+		return models.TestConfiguration{}, repository.ErrTestConfigNotFound
+	}
+	cfg.CreatedAt = existing.CreatedAt
+	cfg.UpdatedAt = time.Now().UTC()
+	m.items[cfg.ID] = cfg
+	return cfg, nil
+}
+
+func (m *inMemoryTestConfigRepo) Delete(_ context.Context, id, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	existing, ok := m.items[id]
+	if !ok || existing.UserID != userID {
+		return repository.ErrTestConfigNotFound
+	}
+	delete(m.items, id)
+	return nil
+}
+
+func TestRouterTestConfigurationsAndPreview(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := log.New(&logBuf, "", 0)
+
+	healthSvc := service.NewHealthServiceWithDeps("pertaas-backend", stubDBPinger{}, nil)
+	authSvc, err := service.NewAuthService(newInMemoryUserRepo(), config.AuthConfig{
+		JWTSecret:  "0123456789abcdef0123456789abcdef",
+		JWTExpiry:  time.Hour,
+		JWTIssuer:  "pertaas-test",
+		BcryptCost: bcrypt.MinCost,
+	})
+	if err != nil {
+		t.Fatalf("NewAuthService() unexpected error: %v", err)
+	}
+
+	validator := security.NewURLValidatorWithResolver(&stubIPResolver{
+		ips: map[string][]net.IPAddr{
+			"test.k6.io": {{IP: net.ParseIP("93.184.216.34")}},
+		},
+	}, time.Second)
+	cipher, err := security.NewSecretCipher("0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatalf("NewSecretCipher() error: %v", err)
+	}
+	tcSvc := service.NewTestConfigService(newInMemoryTestConfigRepo(), validator, cipher, config.TestLimitsConfig{
+		MaxVirtualUsers:          50,
+		MaxTestDurationSeconds:   120,
+		MaxRequestTimeoutSeconds: 30,
+		MaxRequestSizeBytes:      4096,
+	})
+
+	router := NewRouterWithDeps(RouterDeps{
+		Health:        handlers.NewHealthHandler(healthSvc),
+		Ready:         handlers.NewReadyHandler(healthSvc),
+		Auth:          handlers.NewAuthHandler(authSvc),
+		TestConfigs:   handlers.NewTestConfigHandler(tcSvc),
+		Authenticator: authSvc,
+	}, config.Config{
+		ServiceName:        "pertaas-backend",
+		CORSAllowedOrigins: []string{"http://localhost:5173"},
+	}, logger)
+
+	regUser := func(email string) string {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(
+			http.MethodPost,
+			"/api/auth/register",
+			bytes.NewBufferString(`{"name":"Tester","email":"`+email+`","password":"Password123!"}`),
+		))
+		var res service.AuthResult
+		_ = json.NewDecoder(rec.Body).Decode(&res)
+		return res.Token
+	}
+
+	tokenA := regUser("tca@example.com")
+	tokenB := regUser("tcb@example.com")
+
+	doReq := func(method, path, token, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Unauthenticated preview rejected
+	if rec := doReq(http.MethodPost, "/api/test-configs/preview", "", `{"url":"https://test.k6.io","method":"GET","virtual_users":10,"duration_seconds":30,"timeout_seconds":10}`); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated preview = %d, want 401", rec.Code)
+	}
+
+	// Preview valid example config
+	prevRec := doReq(http.MethodPost, "/api/test-configs/preview", tokenA, `{"url":"https://test.k6.io","method":"GET","virtual_users":10,"duration_seconds":30,"timeout_seconds":10}`)
+	if prevRec.Code != http.StatusOK {
+		t.Fatalf("preview = %d: %s", prevRec.Code, prevRec.Body.String())
+	}
+
+	// Platform limit enforced
+	if rec := doReq(http.MethodPost, "/api/test-configs", tokenA, `{"url":"https://test.k6.io","method":"GET","virtual_users":100,"duration_seconds":30,"timeout_seconds":10}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("exceeding max VUs = %d, want 400", rec.Code)
+	}
+
+	// Create config with auth secret and confirm secret is never returned
+	createRec := doReq(http.MethodPost, "/api/test-configs", tokenA, `{"url":"https://test.k6.io/post","method":"POST","virtual_users":10,"duration_seconds":30,"timeout_seconds":10,"auth":{"type":"bearer","token":"secret-k6-token"},"body":"{\"ok\":true}"}`)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create test config = %d: %s", createRec.Code, createRec.Body.String())
+	}
+	if strings.Contains(createRec.Body.String(), "secret-k6-token") {
+		t.Fatalf("create response leaked secret token: %s", createRec.Body.String())
+	}
+	var createBody map[string]models.TestConfiguration
+	_ = json.NewDecoder(createRec.Body).Decode(&createBody)
+	cfgID := createBody["test_configuration"].ID
+
+	// User B cannot view, preview, update, or delete User A's test config
+	if rec := doReq(http.MethodGet, "/api/test-configs/"+cfgID, tokenB, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("User B get = %d, want 403", rec.Code)
+	}
+	if rec := doReq(http.MethodGet, "/api/test-configs/"+cfgID+"/preview", tokenB, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("User B get preview = %d, want 403", rec.Code)
+	}
+	if rec := doReq(http.MethodDelete, "/api/test-configs/"+cfgID, tokenB, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("User B delete = %d, want 403", rec.Code)
+	}
+
+	// User A previews saved config, updates, and deletes
+	if rec := doReq(http.MethodGet, "/api/test-configs/"+cfgID+"/preview", tokenA, ""); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "secret-k6-token") {
+		t.Fatalf("User A get preview failed or leaked secret: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodPut, "/api/test-configs/"+cfgID, tokenA, `{"url":"https://test.k6.io","method":"GET","virtual_users":5,"duration_seconds":15,"timeout_seconds":5}`); rec.Code != http.StatusOK {
+		t.Fatalf("User A update = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodDelete, "/api/test-configs/"+cfgID, tokenA, ""); rec.Code != http.StatusOK {
+		t.Fatalf("User A delete = %d", rec.Code)
+	}
+}

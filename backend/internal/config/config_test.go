@@ -189,3 +189,30 @@ func TestAuthConfigValidationAndRedaction(t *testing.T) {
 		t.Fatal("expected error for short JWT_SECRET")
 	}
 }
+
+func TestTestLimitsConfigDefaultsAndRedaction(t *testing.T) {
+	t.Setenv("MAX_VIRTUAL_USERS", "")
+	t.Setenv("MAX_TEST_DURATION_SECONDS", "")
+	t.Setenv("MAX_REQUEST_TIMEOUT_SECONDS", "")
+	t.Setenv("MAX_REQUEST_SIZE_BYTES", "")
+	t.Setenv("TEST_AUTH_ENCRYPTION_KEY", "my-super-secret-aes-key-32-chars!!")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+
+	if cfg.TestLimits.MaxVirtualUsers != 100 || cfg.TestLimits.MaxTestDurationSeconds != 300 || cfg.TestLimits.MaxRequestTimeoutSeconds != 60 || cfg.TestLimits.MaxRequestSizeBytes != 1048576 {
+		t.Errorf("unexpected default limits: %+v", cfg.TestLimits)
+	}
+
+	formatted := fmt.Sprintf("%v %#v", cfg.TestLimits, cfg.TestLimits)
+	if strings.Contains(formatted, "my-super-secret-aes-key-32-chars!!") {
+		t.Fatalf("TestLimitsConfig formatting leaked encryption key: %s", formatted)
+	}
+
+	t.Setenv("MAX_VIRTUAL_USERS", "0")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error for MAX_VIRTUAL_USERS=0")
+	}
+}

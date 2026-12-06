@@ -24,6 +24,29 @@ type Config struct {
 	ShutdownTimeout    time.Duration
 	DB                 DatabaseConfig
 	Auth               AuthConfig
+	TestLimits         TestLimitsConfig
+}
+
+// TestLimitsConfig defines server-enforced ceiling limits and encryption settings for test configs.
+type TestLimitsConfig struct {
+	MaxVirtualUsers          int
+	MaxTestDurationSeconds   int
+	MaxRequestTimeoutSeconds int
+	MaxRequestSizeBytes      int
+	EncryptionKey            string
+}
+
+// String redacts the encryption key when TestLimitsConfig is formatted.
+func (t TestLimitsConfig) String() string {
+	return fmt.Sprintf(
+		"TestLimitsConfig{MaxVirtualUsers:%d MaxTestDurationSeconds:%d MaxRequestTimeoutSeconds:%d MaxRequestSizeBytes:%d EncryptionKey:[REDACTED]}",
+		t.MaxVirtualUsers, t.MaxTestDurationSeconds, t.MaxRequestTimeoutSeconds, t.MaxRequestSizeBytes,
+	)
+}
+
+// GoString implements fmt.GoStringer to ensure %#v never leaks the encryption key.
+func (t TestLimitsConfig) GoString() string {
+	return t.String()
 }
 
 // AuthConfig holds JWT signing and password hashing settings.
@@ -113,6 +136,11 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	limitsCfg, err := loadTestLimitsConfig()
+	if err != nil {
+		return Config{}, err
+	}
+
 	origins := parseCSV(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:5173"))
 
 	return Config{
@@ -127,6 +155,37 @@ func Load() (Config, error) {
 		ShutdownTimeout:    shutdownTimeout,
 		DB:                 dbCfg,
 		Auth:               authCfg,
+		TestLimits:         limitsCfg,
+	}, nil
+}
+
+func loadTestLimitsConfig() (TestLimitsConfig, error) {
+	maxVUs, err := getIntEnv("MAX_VIRTUAL_USERS", 100, 1)
+	if err != nil {
+		return TestLimitsConfig{}, fmt.Errorf("invalid MAX_VIRTUAL_USERS: %w", err)
+	}
+
+	maxDuration, err := getIntEnv("MAX_TEST_DURATION_SECONDS", 300, 1)
+	if err != nil {
+		return TestLimitsConfig{}, fmt.Errorf("invalid MAX_TEST_DURATION_SECONDS: %w", err)
+	}
+
+	maxTimeout, err := getIntEnv("MAX_REQUEST_TIMEOUT_SECONDS", 60, 1)
+	if err != nil {
+		return TestLimitsConfig{}, fmt.Errorf("invalid MAX_REQUEST_TIMEOUT_SECONDS: %w", err)
+	}
+
+	maxReqSize, err := getIntEnv("MAX_REQUEST_SIZE_BYTES", 1048576, 1024)
+	if err != nil {
+		return TestLimitsConfig{}, fmt.Errorf("invalid MAX_REQUEST_SIZE_BYTES: %w", err)
+	}
+
+	return TestLimitsConfig{
+		MaxVirtualUsers:          maxVUs,
+		MaxTestDurationSeconds:   maxDuration,
+		MaxRequestTimeoutSeconds: maxTimeout,
+		MaxRequestSizeBytes:      maxReqSize,
+		EncryptionKey:            os.Getenv("TEST_AUTH_ENCRYPTION_KEY"),
 	}, nil
 }
 

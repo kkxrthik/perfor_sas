@@ -15,6 +15,7 @@ type RouterDeps struct {
 	Ready         *handlers.ReadyHandler
 	Auth          *handlers.AuthHandler
 	Applications  *handlers.ApplicationHandler
+	TestConfigs   *handlers.TestConfigHandler
 	Authenticator middleware.TokenAuthenticator
 }
 
@@ -78,6 +79,16 @@ func NewRouterWithDeps(deps RouterDeps, cfg config.Config, logger *log.Logger) h
 		mux.Handle("GET /api/applications/{id}/endpoints", requireAuth(http.HandlerFunc(deps.Applications.ListEndpoints)))
 		mux.Handle("PUT /api/endpoints/{id}", requireAuth(http.HandlerFunc(deps.Applications.UpdateEndpoint)))
 		mux.Handle("DELETE /api/endpoints/{id}", requireAuth(http.HandlerFunc(deps.Applications.DeleteEndpoint)))
+	}
+
+	if deps.TestConfigs != nil {
+		mux.Handle("POST /api/test-configs/preview", requireAuth(http.HandlerFunc(deps.TestConfigs.Preview)))
+		mux.Handle("POST /api/test-configs", requireAuth(http.HandlerFunc(deps.TestConfigs.Create)))
+		mux.Handle("GET /api/test-configs", requireAuth(http.HandlerFunc(deps.TestConfigs.List)))
+		mux.Handle("GET /api/test-configs/{id}", requireAuth(http.HandlerFunc(deps.TestConfigs.Get)))
+		mux.Handle("GET /api/test-configs/{id}/preview", requireAuth(http.HandlerFunc(deps.TestConfigs.GetPreview)))
+		mux.Handle("PUT /api/test-configs/{id}", requireAuth(http.HandlerFunc(deps.TestConfigs.Update)))
+		mux.Handle("DELETE /api/test-configs/{id}", requireAuth(http.HandlerFunc(deps.TestConfigs.Delete)))
 	}
 
 	return middleware.Chain(
