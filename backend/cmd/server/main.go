@@ -1,50 +1,66 @@
 package main
 
 import (
-	"encoding/json"
+	"context"
+	"errors"
 	"log"
 	"net/http"
 	"os"
-	"time"
+	"os/signal"
+	"syscall"
+
+	"github.com/kkxrthik/perfor_sas/backend/internal/config"
+	"github.com/kkxrthik/perfor_sas/backend/internal/handlers"
+	"github.com/kkxrthik/perfor_sas/backend/internal/routes"
+	"github.com/kkxrthik/perfor_sas/backend/internal/service"
 )
 
-type healthResponse struct {
-	Status  string `json:"status"`
-	Service string `json:"service"`
-	Env     string `json:"env"`
-}
-
 func main() {
-	port := getEnv("PORT", "8080")
-	appEnv := getEnv("APP_ENV", "development")
+	logger := log.New(os.Stdout, "", log.LstdFlags|log.LUTC)
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(healthResponse{
-			Status:  "ok",
-			Service: "pertaas-backend",
-			Env:     appEnv,
-		}); err != nil {
-			http.Error(w, "failed to encode response", http.StatusInternalServerError)
-		}
-	})
+	cfg, err := config.Load()
+	if err != nil {
+		logger.Fatalf("failed to load configuration: %v", err)
+	}
+
+	healthService := service.NewHealthService(cfg.ServiceName)
+	healthHandler := handlers.NewHealthHandler(healthService)
+	router := routes.NewRouter(healthHandler, cfg, logger)
 
 	server := &http.Server{
-		Addr:              ":" + port,
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
+		Addr:              ":" + cfg.Port,
+		Handler:           router,
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		ReadTimeout:       cfg.ReadTimeout,
+		WriteTimeout:      cfg.WriteTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
 	}
 
-	log.Printf("PerTaaS backend listening on :%s (env=%s)", port, appEnv)
-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("server exited with error: %v", err)
-	}
-}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-func getEnv(key, fallback string) string {
-	if value := os.Getenv(key); value != "" {
-		return value
+	serverErr := make(chan error, 1)
+	go func() {
+		logger.Printf("starting %s on :%s (env=%s)", cfg.ServiceName, cfg.Port, cfg.AppEnv)
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+		}
+		close(serverErr)
+	}()
+
+	select {
+	case err := <-serverErr:
+		if err != nil {
+			logger.Fatalf("server failed: %v", err)
+		}
+	case <-ctx.Done():
+		logger.Printf("shutdown signal received, draining connections (timeout=%s)", cfg.ShutdownTimeout)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		defer cancel()
+
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			logger.Fatalf("graceful shutdown failed: %v", err)
+		}
+		logger.Printf("server stopped gracefully")
 	}
-	return fallback
 }

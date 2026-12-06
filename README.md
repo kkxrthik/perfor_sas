@@ -61,7 +61,7 @@ go run ./cmd/server
 Verify the health endpoint:
 
 ```bash
-curl http://localhost:8080/healthz
+curl http://localhost:8080/health
 ```
 
 Build the backend binary:
