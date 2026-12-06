@@ -1,7 +1,9 @@
 package config
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -12,6 +14,12 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("SERVICE_NAME", "")
 	t.Setenv("CORS_ALLOWED_ORIGINS", "")
 	t.Setenv("SHUTDOWN_TIMEOUT", "")
+	t.Setenv("DB_HOST", "")
+	t.Setenv("DB_PORT", "")
+	t.Setenv("DB_NAME", "")
+	t.Setenv("DB_USER", "")
+	t.Setenv("DB_PASSWORD", "")
+	t.Setenv("DB_SSLMODE", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -33,6 +41,15 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.ShutdownTimeout != 10*time.Second {
 		t.Errorf("ShutdownTimeout = %v, want %v", cfg.ShutdownTimeout, 10*time.Second)
 	}
+	if cfg.DB.Host != "localhost" || cfg.DB.Port != "5432" || cfg.DB.Name != "pertaas" || cfg.DB.SSLMode != "disable" {
+		t.Errorf("unexpected default DB config: %+v", cfg.DB)
+	}
+	if cfg.DB.User != "" || cfg.DB.Password != "" {
+		t.Errorf("expected empty default DB credentials, got non-empty values")
+	}
+	if cfg.DB.MaxOpenConns != 25 || cfg.DB.MaxIdleConns != 10 {
+		t.Errorf("unexpected pool defaults: open=%d idle=%d", cfg.DB.MaxOpenConns, cfg.DB.MaxIdleConns)
+	}
 }
 
 func TestLoadCustomValues(t *testing.T) {
@@ -41,6 +58,14 @@ func TestLoadCustomValues(t *testing.T) {
 	t.Setenv("SERVICE_NAME", "pertaas-api")
 	t.Setenv("CORS_ALLOWED_ORIGINS", "https://app.pertaas.io, http://localhost:3000")
 	t.Setenv("SHUTDOWN_TIMEOUT", "25s")
+	t.Setenv("DB_HOST", "pg.internal")
+	t.Setenv("DB_PORT", "5433")
+	t.Setenv("DB_NAME", "pertaas_prod")
+	t.Setenv("DB_USER", "svc_user")
+	t.Setenv("DB_PASSWORD", "s3cr3t!#")
+	t.Setenv("DB_SSLMODE", "require")
+	t.Setenv("DB_MAX_OPEN_CONNS", "40")
+	t.Setenv("DB_MAX_IDLE_CONNS", "15")
 
 	cfg, err := Load()
 	if err != nil {
@@ -62,6 +87,41 @@ func TestLoadCustomValues(t *testing.T) {
 	}
 	if cfg.ShutdownTimeout != 25*time.Second {
 		t.Errorf("ShutdownTimeout = %v, want %v", cfg.ShutdownTimeout, 25*time.Second)
+	}
+	if cfg.DB.Host != "pg.internal" || cfg.DB.Port != "5433" || cfg.DB.Name != "pertaas_prod" || cfg.DB.SSLMode != "require" {
+		t.Errorf("unexpected custom DB config: %+v", cfg.DB)
+	}
+	if cfg.DB.MaxOpenConns != 40 || cfg.DB.MaxIdleConns != 15 {
+		t.Errorf("unexpected pool settings: open=%d idle=%d", cfg.DB.MaxOpenConns, cfg.DB.MaxIdleConns)
+	}
+}
+
+func TestDatabaseConfigRedactionAndValidation(t *testing.T) {
+	dbCfg := DatabaseConfig{
+		Host:     "localhost",
+		Port:     "5432",
+		Name:     "pertaas",
+		User:     "secret_user",
+		Password: "super_secret_password",
+		SSLMode:  "disable",
+	}
+
+	if err := dbCfg.ValidateCredentials(); err != nil {
+		t.Fatalf("ValidateCredentials() unexpected error: %v", err)
+	}
+
+	formatted := fmt.Sprintf("%v %#v", dbCfg, dbCfg)
+	if strings.Contains(formatted, "secret_user") || strings.Contains(formatted, "super_secret_password") {
+		t.Fatalf("DatabaseConfig formatting leaked credentials: %s", formatted)
+	}
+
+	if safe := dbCfg.SafeTarget(); safe != "localhost:5432/pertaas?sslmode=disable" {
+		t.Errorf("SafeTarget() = %q", safe)
+	}
+
+	missingCreds := DatabaseConfig{Host: "localhost", Port: "5432", Name: "pertaas"}
+	if err := missingCreds.ValidateCredentials(); err == nil {
+		t.Fatal("expected error for missing DB_USER and DB_PASSWORD")
 	}
 }
 
@@ -85,6 +145,25 @@ func TestLoadValidationErrors(t *testing.T) {
 		t.Setenv("SHUTDOWN_TIMEOUT", "-5s")
 		if _, err := Load(); err == nil {
 			t.Fatal("expected error for non-positive SHUTDOWN_TIMEOUT, got nil")
+		}
+	})
+
+	t.Run("invalid db port", func(t *testing.T) {
+		t.Setenv("PORT", "8080")
+		t.Setenv("SHUTDOWN_TIMEOUT", "10s")
+		t.Setenv("DB_PORT", "invalid")
+		if _, err := Load(); err == nil {
+			t.Fatal("expected error for invalid DB_PORT, got nil")
+		}
+	})
+
+	t.Run("invalid db sslmode", func(t *testing.T) {
+		t.Setenv("PORT", "8080")
+		t.Setenv("SHUTDOWN_TIMEOUT", "10s")
+		t.Setenv("DB_PORT", "5432")
+		t.Setenv("DB_SSLMODE", "invalid-mode")
+		if _, err := Load(); err == nil {
+			t.Fatal("expected error for invalid DB_SSLMODE, got nil")
 		}
 	})
 }

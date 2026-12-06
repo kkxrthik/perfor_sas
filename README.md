@@ -33,8 +33,25 @@ The frontend and backend are independent services and can be started separately.
 
 - Node.js (v20+ recommended) and npm
 - Go (v1.22+ recommended)
+- Docker & Docker Compose (for local PostgreSQL)
 
-### 1. Frontend
+### 1. Database (PostgreSQL)
+
+```bash
+cd infrastructure
+cp .env.example .env
+# Edit infrastructure/.env with local database credentials
+docker compose up -d
+```
+
+Run SQL migrations from `backend/`:
+
+```bash
+cd backend
+go run ./cmd/migrate up
+```
+
+### 2. Frontend
 
 ```bash
 cd frontend
@@ -50,21 +67,23 @@ cd frontend
 npm run build
 ```
 
-### 2. Backend
+### 3. Backend
 
 ```bash
 cd backend
 cp .env.example .env
+# Configure DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD, DB_SSLMODE
 go run ./cmd/server
 ```
 
-Verify the health endpoint:
+Verify liveness and database readiness endpoints:
 
 ```bash
 curl http://localhost:8080/health
+curl http://localhost:8080/health/ready
 ```
 
-Build the backend binary:
+Build the backend binaries:
 
 ```bash
 cd backend

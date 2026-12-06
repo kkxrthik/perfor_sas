@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/kkxrthik/perfor_sas/backend/internal/config"
+	"github.com/kkxrthik/perfor_sas/backend/internal/database"
 	"github.com/kkxrthik/perfor_sas/backend/internal/handlers"
 	"github.com/kkxrthik/perfor_sas/backend/internal/routes"
 	"github.com/kkxrthik/perfor_sas/backend/internal/service"
@@ -23,9 +24,29 @@ func main() {
 		logger.Fatalf("failed to load configuration: %v", err)
 	}
 
-	healthService := service.NewHealthService(cfg.ServiceName)
+	var dbPinger service.DBPinger
+	db, err := database.OpenPool(cfg.DB)
+	if err != nil {
+		logger.Printf("warning: PostgreSQL pool not initialized (%v); /health/ready will report unavailable", err)
+	} else {
+		defer func() {
+			if closeErr := db.Close(); closeErr != nil {
+				logger.Printf("warning: error closing PostgreSQL pool: %v", closeErr)
+			}
+		}()
+		dbPinger = db
+
+		if pingErr := db.Ping(context.Background()); pingErr != nil {
+			logger.Printf("warning: initial PostgreSQL ping failed (%v); /health/ready will retry on requests", pingErr)
+		} else {
+			logger.Printf("connected to PostgreSQL at %s", db.SafeTarget())
+		}
+	}
+
+	healthService := service.NewHealthServiceWithDeps(cfg.ServiceName, dbPinger, nil)
 	healthHandler := handlers.NewHealthHandler(healthService)
-	router := routes.NewRouter(healthHandler, cfg, logger)
+	readyHandler := handlers.NewReadyHandler(healthService)
+	router := routes.NewRouter(healthHandler, readyHandler, cfg, logger)
 
 	server := &http.Server{
 		Addr:              ":" + cfg.Port,

@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -19,12 +21,28 @@ type Config struct {
 	WriteTimeout       time.Duration
 	IdleTimeout        time.Duration
 	ShutdownTimeout    time.Duration
+	DB                 DatabaseConfig
+}
+
+// DatabaseConfig holds PostgreSQL connection and pool settings.
+type DatabaseConfig struct {
+	Host            string
+	Port            string
+	Name            string
+	User            string
+	Password        string
+	SSLMode         string
+	MaxOpenConns    int
+	MaxIdleConns    int
+	ConnMaxLifetime time.Duration
+	ConnMaxIdleTime time.Duration
+	PingTimeout     time.Duration
 }
 
 // Load reads configuration from environment variables and applies safe defaults.
 func Load() (Config, error) {
 	port := getEnv("PORT", "8080")
-	if err := validatePort(port); err != nil {
+	if err := validatePort("PORT", port); err != nil {
 		return Config{}, err
 	}
 
@@ -48,6 +66,11 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("invalid IDLE_TIMEOUT: %w", err)
 	}
 
+	dbCfg, err := loadDatabaseConfig()
+	if err != nil {
+		return Config{}, err
+	}
+
 	origins := parseCSV(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:5173"))
 
 	return Config{
@@ -60,7 +83,118 @@ func Load() (Config, error) {
 		WriteTimeout:       writeTimeout,
 		IdleTimeout:        idleTimeout,
 		ShutdownTimeout:    shutdownTimeout,
+		DB:                 dbCfg,
 	}, nil
+}
+
+func loadDatabaseConfig() (DatabaseConfig, error) {
+	dbPort := getEnv("DB_PORT", "5432")
+	if err := validatePort("DB_PORT", dbPort); err != nil {
+		return DatabaseConfig{}, err
+	}
+
+	sslMode := getEnv("DB_SSLMODE", "disable")
+	if !isValidSSLMode(sslMode) {
+		return DatabaseConfig{}, fmt.Errorf("invalid DB_SSLMODE %q", sslMode)
+	}
+
+	maxOpenConns, err := getIntEnv("DB_MAX_OPEN_CONNS", 25, 1)
+	if err != nil {
+		return DatabaseConfig{}, fmt.Errorf("invalid DB_MAX_OPEN_CONNS: %w", err)
+	}
+
+	maxIdleConns, err := getIntEnv("DB_MAX_IDLE_CONNS", 10, 0)
+	if err != nil {
+		return DatabaseConfig{}, fmt.Errorf("invalid DB_MAX_IDLE_CONNS: %w", err)
+	}
+	if maxIdleConns > maxOpenConns {
+		maxIdleConns = maxOpenConns
+	}
+
+	connMaxLifetime, err := getDurationEnv("DB_CONN_MAX_LIFETIME", 30*time.Minute)
+	if err != nil {
+		return DatabaseConfig{}, fmt.Errorf("invalid DB_CONN_MAX_LIFETIME: %w", err)
+	}
+
+	connMaxIdleTime, err := getDurationEnv("DB_CONN_MAX_IDLE_TIME", 5*time.Minute)
+	if err != nil {
+		return DatabaseConfig{}, fmt.Errorf("invalid DB_CONN_MAX_IDLE_TIME: %w", err)
+	}
+
+	pingTimeout, err := getDurationEnv("DB_PING_TIMEOUT", 5*time.Second)
+	if err != nil {
+		return DatabaseConfig{}, fmt.Errorf("invalid DB_PING_TIMEOUT: %w", err)
+	}
+
+	return DatabaseConfig{
+		Host:            getEnv("DB_HOST", "localhost"),
+		Port:            dbPort,
+		Name:            getEnv("DB_NAME", "pertaas"),
+		User:            strings.TrimSpace(os.Getenv("DB_USER")),
+		Password:        os.Getenv("DB_PASSWORD"),
+		SSLMode:         sslMode,
+		MaxOpenConns:    maxOpenConns,
+		MaxIdleConns:    maxIdleConns,
+		ConnMaxLifetime: connMaxLifetime,
+		ConnMaxIdleTime: connMaxIdleTime,
+		PingTimeout:     pingTimeout,
+	}, nil
+}
+
+// ValidateCredentials verifies that all required PostgreSQL connection fields are populated.
+func (d DatabaseConfig) ValidateCredentials() error {
+	var missing []string
+	if strings.TrimSpace(d.Host) == "" {
+		missing = append(missing, "DB_HOST")
+	}
+	if strings.TrimSpace(d.Port) == "" {
+		missing = append(missing, "DB_PORT")
+	}
+	if strings.TrimSpace(d.Name) == "" {
+		missing = append(missing, "DB_NAME")
+	}
+	if strings.TrimSpace(d.User) == "" {
+		missing = append(missing, "DB_USER")
+	}
+	if d.Password == "" {
+		missing = append(missing, "DB_PASSWORD")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("missing required database configuration: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// DSN constructs a PostgreSQL connection URI with properly escaped credentials.
+func (d DatabaseConfig) DSN() string {
+	u := &url.URL{
+		Scheme: "postgres",
+		User:   url.UserPassword(d.User, d.Password),
+		Host:   net.JoinHostPort(d.Host, d.Port),
+		Path:   d.Name,
+	}
+	q := u.Query()
+	q.Set("sslmode", d.SSLMode)
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// SafeTarget returns a redacted target description suitable for logs.
+func (d DatabaseConfig) SafeTarget() string {
+	return fmt.Sprintf("%s/%s?sslmode=%s", net.JoinHostPort(d.Host, d.Port), d.Name, d.SSLMode)
+}
+
+// String redacts sensitive credentials when DatabaseConfig is formatted.
+func (d DatabaseConfig) String() string {
+	return fmt.Sprintf(
+		"DatabaseConfig{Host:%s Port:%s Name:%s User:[REDACTED] Password:[REDACTED] SSLMode:%s MaxOpenConns:%d MaxIdleConns:%d}",
+		d.Host, d.Port, d.Name, d.SSLMode, d.MaxOpenConns, d.MaxIdleConns,
+	)
+}
+
+// GoString implements fmt.GoStringer to ensure %#v never leaks credentials.
+func (d DatabaseConfig) GoString() string {
+	return d.String()
 }
 
 func getEnv(key, fallback string) string {
@@ -86,12 +220,37 @@ func getDurationEnv(key string, fallback time.Duration) (time.Duration, error) {
 	return d, nil
 }
 
-func validatePort(port string) error {
+func getIntEnv(key string, fallback, min int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, err
+	}
+	if v < min {
+		return 0, fmt.Errorf("value must be >= %d, got %d", min, v)
+	}
+	return v, nil
+}
+
+func validatePort(name, port string) error {
 	p, err := strconv.Atoi(port)
 	if err != nil || p < 1 || p > 65535 {
-		return fmt.Errorf("invalid PORT %q: must be an integer between 1 and 65535", port)
+		return fmt.Errorf("invalid %s %q: must be an integer between 1 and 65535", name, port)
 	}
 	return nil
+}
+
+func isValidSSLMode(mode string) bool {
+	switch mode {
+	case "disable", "allow", "prefer", "require", "verify-ca", "verify-full":
+		return true
+	default:
+		return false
+	}
 }
 
 func parseCSV(raw string) []string {

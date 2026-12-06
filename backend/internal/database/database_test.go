@@ -1,0 +1,106 @@
+package database
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/kkxrthik/perfor_sas/backend/internal/config"
+	"github.com/kkxrthik/perfor_sas/backend/migrations"
+)
+
+func TestOpenPoolMissingCredentials(t *testing.T) {
+	_, err := OpenPool(config.DatabaseConfig{
+		Host: "localhost",
+		Port: "5432",
+		Name: "pertaas",
+	})
+	if !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("expected ErrNotConfigured, got %v", err)
+	}
+}
+
+func TestOpenPoolAndPingNil(t *testing.T) {
+	var nilDB *DB
+	if err := nilDB.Ping(context.Background()); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("nilDB.Ping() = %v, want ErrNotConfigured", err)
+	}
+	if err := nilDB.Close(); err != nil {
+		t.Fatalf("nilDB.Close() = %v, want nil", err)
+	}
+}
+
+func TestSanitizeDBErrorRedactsDSN(t *testing.T) {
+	raw := errors.New("connect failed: postgres://user:supersecret@localhost:5432/pertaas")
+	sanitized := sanitizeDBError(raw, "localhost:5432/pertaas?sslmode=disable")
+	if strings.Contains(sanitized.Error(), "supersecret") || strings.Contains(sanitized.Error(), "postgres://") {
+		t.Fatalf("sanitizeDBError leaked DSN or credentials: %v", sanitized)
+	}
+}
+
+func TestOpenPoolConfiguresPool(t *testing.T) {
+	db, err := OpenPool(config.DatabaseConfig{
+		Host:            "localhost",
+		Port:            "5432",
+		Name:            "pertaas",
+		User:            "testuser",
+		Password:        "testpass",
+		SSLMode:         "disable",
+		MaxOpenConns:    15,
+		MaxIdleConns:    5,
+		ConnMaxLifetime: 10 * time.Minute,
+		ConnMaxIdleTime: 2 * time.Minute,
+		PingTimeout:     2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("OpenPool() unexpected error: %v", err)
+	}
+	defer db.Close()
+
+	if db.SQL() == nil {
+		t.Fatal("expected non-nil *sql.DB")
+	}
+	if got := db.SafeTarget(); got != "localhost:5432/pertaas?sslmode=disable" {
+		t.Errorf("SafeTarget() = %q", got)
+	}
+}
+
+func TestLoadMigrationsFromEmbeddedFS(t *testing.T) {
+	migs, err := LoadMigrations(migrations.Files)
+	if err != nil {
+		t.Fatalf("LoadMigrations(migrations.Files) failed: %v", err)
+	}
+	if len(migs) != 1 {
+		t.Fatalf("len(migs) = %d, want 1", len(migs))
+	}
+	if migs[0].Version != 1 || migs[0].Name != "init" {
+		t.Errorf("unexpected migration metadata: %+v", migs[0])
+	}
+	if strings.TrimSpace(migs[0].UpSQL) == "" || strings.TrimSpace(migs[0].DownSQL) == "" {
+		t.Errorf("expected non-empty up and down SQL in migration 000001_init")
+	}
+}
+
+func TestLoadMigrationsSortsAndValidates(t *testing.T) {
+	fsys := fstest.MapFS{
+		"000002_second.up.sql":   {Data: []byte("SELECT 2;")},
+		"000002_second.down.sql": {Data: []byte("SELECT 2;")},
+		"000001_first.up.sql":    {Data: []byte("SELECT 1;")},
+		"000001_first.down.sql":  {Data: []byte("SELECT 1;")},
+		"README.md":              {Data: []byte("ignored")},
+	}
+
+	migs, err := LoadMigrations(fsys)
+	if err != nil {
+		t.Fatalf("LoadMigrations() unexpected error: %v", err)
+	}
+	if len(migs) != 2 {
+		t.Fatalf("len(migs) = %d, want 2", len(migs))
+	}
+	if migs[0].Version != 1 || migs[1].Version != 2 {
+		t.Errorf("migrations not sorted by version: %+v", migs)
+	}
+}

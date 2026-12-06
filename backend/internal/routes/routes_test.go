@@ -2,7 +2,9 @@ package routes
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -15,21 +17,30 @@ import (
 	"github.com/kkxrthik/perfor_sas/backend/internal/service"
 )
 
+type stubDBPinger struct {
+	err error
+}
+
+func (s stubDBPinger) Ping(context.Context) error {
+	return s.err
+}
+
 func TestRouterHealthAndMiddleware(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := log.New(&logBuf, "", 0)
 	fixedTime := time.Date(2026, 12, 6, 10, 30, 0, 0, time.UTC)
 
-	svc := service.NewHealthServiceWithClock("pertaas-backend", func() time.Time {
+	svc := service.NewHealthServiceWithDeps("pertaas-backend", stubDBPinger{}, func() time.Time {
 		return fixedTime
 	})
 	healthHandler := handlers.NewHealthHandler(svc)
+	readyHandler := handlers.NewReadyHandler(svc)
 	cfg := config.Config{
 		ServiceName:        "pertaas-backend",
 		CORSAllowedOrigins: []string{"http://localhost:5173"},
 	}
 
-	router := NewRouter(healthHandler, cfg, logger)
+	router := NewRouter(healthHandler, readyHandler, cfg, logger)
 
 	t.Run("GET /health returns 200 and CORS headers", func(t *testing.T) {
 		logBuf.Reset()
@@ -55,6 +66,42 @@ func TestRouterHealthAndMiddleware(t *testing.T) {
 		}
 		if !strings.Contains(logBuf.String(), "GET /health status=200") {
 			t.Errorf("expected request log entry, got %q", logBuf.String())
+		}
+	})
+
+	t.Run("GET /health/ready returns 200 when database is up", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/health/ready", nil)
+		rec := httptest.NewRecorder()
+
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status code = %d, want %d", rec.Code, http.StatusOK)
+		}
+		var body service.ReadinessReport
+		if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+			t.Fatalf("failed to decode body: %v", err)
+		}
+		if body.Status != "ready" || body.Database != "up" {
+			t.Errorf("unexpected readiness payload: %+v", body)
+		}
+	})
+
+	t.Run("GET /health/ready returns 503 when database is down", func(t *testing.T) {
+		downSvc := service.NewHealthServiceWithDeps(
+			"pertaas-backend",
+			stubDBPinger{err: errors.New("dial refused")},
+			func() time.Time { return fixedTime },
+		)
+		downRouter := NewRouter(handlers.NewHealthHandler(downSvc), handlers.NewReadyHandler(downSvc), cfg, logger)
+
+		req := httptest.NewRequest(http.MethodGet, "/health/ready", nil)
+		rec := httptest.NewRecorder()
+
+		downRouter.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status code = %d, want %d", rec.Code, http.StatusServiceUnavailable)
 		}
 	})
 
