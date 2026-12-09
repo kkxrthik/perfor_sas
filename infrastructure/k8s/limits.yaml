@@ -1,0 +1,38 @@
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: pertaas-worker-limits
+  namespace: pertaas-workers
+  labels:
+    app.kubernetes.io/part-of: pertaas
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: "1"
+        memory: "512Mi"
+      defaultRequest:
+        cpu: "250m"
+        memory: "128Mi"
+      max:
+        cpu: "2"
+        memory: "1Gi"
+      min:
+        cpu: "50m"
+        memory: "64Mi"
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: pertaas-worker-quota
+  namespace: pertaas-workers
+  labels:
+    app.kubernetes.io/part-of: pertaas
+spec:
+  hard:
+    pods: "20"
+    requests.cpu: "10"
+    requests.memory: "4Gi"
+    limits.cpu: "20"
+    limits.memory: "8Gi"
+    secrets: "40"

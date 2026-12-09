@@ -26,6 +26,39 @@ type Config struct {
 	Auth               AuthConfig
 	TestLimits         TestLimitsConfig
 	K6                 K6Config
+	K8s                K8sConfig
+}
+
+// K8sConfig configures Kubernetes client connectivity and isolated k6 worker Job orchestration.
+type K8sConfig struct {
+	Namespace          string
+	KubeconfigPath     string
+	Context            string
+	InCluster          string
+	WorkerImage        string
+	ImagePullPolicy    string
+	ServiceAccountName string
+	CPURequest         string
+	CPULimit           string
+	MemoryRequest      string
+	MemoryLimit        string
+	JobTTLSeconds      int32
+	PollInterval       time.Duration
+	ReconcileInterval  time.Duration
+	APITimeout         time.Duration
+}
+
+// String summarizes non-sensitive Kubernetes worker orchestration settings.
+func (k K8sConfig) String() string {
+	return fmt.Sprintf(
+		"K8sConfig{Namespace:%s InCluster:%s WorkerImage:%s ServiceAccount:%s CPU:%s/%s Memory:%s/%s}",
+		k.Namespace, k.InCluster, k.WorkerImage, k.ServiceAccountName, k.CPURequest, k.CPULimit, k.MemoryRequest, k.MemoryLimit,
+	)
+}
+
+// GoString implements fmt.GoStringer.
+func (k K8sConfig) GoString() string {
+	return k.String()
 }
 
 // K6Config configures local k6 execution and background worker behavior.
@@ -166,6 +199,11 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	k8sCfg, err := loadK8sConfig(k6Cfg.WorkerImage)
+	if err != nil {
+		return Config{}, err
+	}
+
 	origins := parseCSV(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:5173"))
 
 	return Config{
@@ -182,13 +220,17 @@ func Load() (Config, error) {
 		Auth:               authCfg,
 		TestLimits:         limitsCfg,
 		K6:                 k6Cfg,
+		K8s:                k8sCfg,
 	}, nil
 }
 
 func loadK6Config() (K6Config, error) {
 	mode := strings.ToLower(getEnv("K6_EXECUTION_MODE", "docker"))
-	if mode != "docker" && mode != "local" {
-		return K6Config{}, fmt.Errorf("invalid K6_EXECUTION_MODE %q: must be docker or local", mode)
+	if mode == "k8s" {
+		mode = "kubernetes"
+	}
+	if mode != "docker" && mode != "local" && mode != "kubernetes" {
+		return K6Config{}, fmt.Errorf("invalid K6_EXECUTION_MODE %q: must be docker, kubernetes, or local", mode)
 	}
 	useWSL := strings.ToLower(getEnv("K6_USE_WSL", "auto"))
 	switch useWSL {
@@ -229,6 +271,92 @@ func loadK6Config() (K6Config, error) {
 		WorkerEnabled:        workerEnabled,
 		WorkerPollInterval:   pollInterval,
 	}, nil
+}
+
+func loadK8sConfig(defaultWorkerImage string) (K8sConfig, error) {
+	inCluster := strings.ToLower(getEnv("K8S_IN_CLUSTER", "auto"))
+	switch inCluster {
+	case "auto", "true", "false":
+	default:
+		return K8sConfig{}, fmt.Errorf("invalid K8S_IN_CLUSTER %q: must be auto, true, or false", inCluster)
+	}
+
+	namespace := getEnv("K8S_NAMESPACE", "pertaas-workers")
+	if !isValidK8sLabel(namespace) {
+		return K8sConfig{}, fmt.Errorf("invalid K8S_NAMESPACE %q: must be a valid Kubernetes namespace name", namespace)
+	}
+
+	pullPolicy := getEnv("K8S_WORKER_IMAGE_PULL_POLICY", "IfNotPresent")
+	switch strings.ToLower(pullPolicy) {
+	case "always":
+		pullPolicy = "Always"
+	case "ifnotpresent":
+		pullPolicy = "IfNotPresent"
+	case "never":
+		pullPolicy = "Never"
+	default:
+		return K8sConfig{}, fmt.Errorf("invalid K8S_WORKER_IMAGE_PULL_POLICY %q: must be Always, IfNotPresent, or Never", pullPolicy)
+	}
+
+	ttlSeconds, err := getIntEnv("K8S_JOB_TTL_SECONDS", 300, 0)
+	if err != nil {
+		return K8sConfig{}, fmt.Errorf("invalid K8S_JOB_TTL_SECONDS: %w", err)
+	}
+
+	pollInterval, err := getDurationEnv("K8S_POLL_INTERVAL", 500*time.Millisecond)
+	if err != nil {
+		return K8sConfig{}, fmt.Errorf("invalid K8S_POLL_INTERVAL: %w", err)
+	}
+
+	reconcileInterval, err := getDurationEnv("K8S_RECONCILE_INTERVAL", 15*time.Second)
+	if err != nil {
+		return K8sConfig{}, fmt.Errorf("invalid K8S_RECONCILE_INTERVAL: %w", err)
+	}
+
+	apiTimeout, err := getDurationEnv("K8S_API_TIMEOUT", 10*time.Second)
+	if err != nil {
+		return K8sConfig{}, fmt.Errorf("invalid K8S_API_TIMEOUT: %w", err)
+	}
+
+	workerImage := getEnv("K8S_WORKER_IMAGE", defaultWorkerImage)
+	if workerImage == "" {
+		workerImage = "pertaas-k6-worker:local"
+	}
+
+	return K8sConfig{
+		Namespace:          namespace,
+		KubeconfigPath:     strings.TrimSpace(os.Getenv("K8S_KUBECONFIG")),
+		Context:            strings.TrimSpace(os.Getenv("K8S_CONTEXT")),
+		InCluster:          inCluster,
+		WorkerImage:        workerImage,
+		ImagePullPolicy:    pullPolicy,
+		ServiceAccountName: getEnv("K8S_WORKER_SERVICE_ACCOUNT", "pertaas-k6-worker"),
+		CPURequest:         getEnv("K8S_WORKER_CPU_REQUEST", "250m"),
+		CPULimit:           getEnv("K8S_WORKER_CPU_LIMIT", "1000m"),
+		MemoryRequest:      getEnv("K8S_WORKER_MEMORY_REQUEST", "128Mi"),
+		MemoryLimit:        getEnv("K8S_WORKER_MEMORY_LIMIT", "512Mi"),
+		JobTTLSeconds:      int32(ttlSeconds),
+		PollInterval:       pollInterval,
+		ReconcileInterval:  reconcileInterval,
+		APITimeout:         apiTimeout,
+	}, nil
+}
+
+func isValidK8sLabel(name string) bool {
+	if len(name) == 0 || len(name) > 63 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' {
+			return false
+		}
+		if (i == 0 || i == len(name)-1) && !isAlphaNum {
+			return false
+		}
+	}
+	return true
 }
 
 func loadTestLimitsConfig() (TestLimitsConfig, error) {

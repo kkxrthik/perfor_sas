@@ -92,12 +92,27 @@ func main() {
 	var execWorker *worker.Worker
 	if testJobRepo != nil && cfg.K6.WorkerEnabled {
 		var runner worker.JobExecutor
-		if cfg.K6.ExecutionMode == "local" {
+		switch cfg.K6.ExecutionMode {
+		case "local":
 			runner = k6runner.NewRunner(cfg.K6)
-		} else {
+		case "kubernetes":
+			k8sClient, k8sErr := k6runner.NewK8sClientset(cfg.K8s)
+			if k8sErr != nil {
+				logger.Fatalf("failed to initialize Kubernetes client: %v", k8sErr)
+			}
+			k8sMetaStore, _ := testJobRepo.(repository.K8sMetadataStore)
+			k8sRunner := k6runner.NewK8sRunner(cfg.K8s, cfg.K6, k8sClient, k8sMetaStore)
+			if nsErr := k8sRunner.EnsureNamespace(context.Background()); nsErr != nil {
+				logger.Printf("warning: failed to ensure Kubernetes worker namespace %q (%v)", cfg.K8s.Namespace, nsErr)
+			}
+			runner = k8sRunner
+		default:
 			runner = k6runner.NewDockerRunner(cfg.K6)
 		}
 		execWorker = worker.NewWorker(testJobRepo, testConfigSvc, urlValidator, runner, cfg.TestLimits, cfg.K6.WorkerPollInterval, logger)
+		if cfg.K6.ExecutionMode == "kubernetes" {
+			execWorker.SetReconcileInterval(cfg.K8s.ReconcileInterval)
+		}
 		execWorker.SetResultRepository(testResultRepo)
 		testJobSvc.SetExecutionHooks(execWorker)
 	}

@@ -25,8 +25,14 @@ var (
 
 const (
 	jobClaimAdvisoryLockKey int64 = 74829103
-	testJobColumns                = `id, user_id, endpoint_id, configuration, encrypted_secrets, status, error_message, stdout, stderr, exit_code, created_at, started_at, completed_at`
+	testJobColumns                = `id, user_id, endpoint_id, configuration, encrypted_secrets, status, error_message, stdout, stderr, exit_code, k8s_namespace, k8s_job_name, k8s_pod_name, created_at, started_at, completed_at`
 )
+
+// K8sMetadataStore persists Kubernetes Job and Pod identifiers for active test jobs and supports reconciliation.
+type K8sMetadataStore interface {
+	UpdateK8sMetadata(ctx context.Context, jobID, namespace, k8sJobName, k8sPodName string) error
+	ListActiveK8sJobs(ctx context.Context) ([]models.TestJob, error)
+}
 
 // TestJobRepository defines persistent queue and lifecycle operations for test jobs.
 type TestJobRepository interface {
@@ -353,6 +359,52 @@ func (r *PostgresTestJobRepository) SaveExecutionResult(
 	return updated, nil
 }
 
+// UpdateK8sMetadata records the Kubernetes namespace, Job name, and Pod name for an active test job.
+func (r *PostgresTestJobRepository) UpdateK8sMetadata(ctx context.Context, jobID, namespace, k8sJobName, k8sPodName string) error {
+	query := `
+		UPDATE test_jobs
+		SET k8s_namespace = CASE WHEN $2 <> '' THEN $2 ELSE k8s_namespace END,
+		    k8s_job_name  = CASE WHEN $3 <> '' THEN $3 ELSE k8s_job_name END,
+		    k8s_pod_name  = CASE WHEN $4 <> '' THEN $4 ELSE k8s_pod_name END
+		WHERE id = $1`
+	res, err := r.db.ExecContext(ctx, query, jobID, namespace, k8sJobName, k8sPodName)
+	if err != nil {
+		return fmt.Errorf("update k8s metadata: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err == nil && affected == 0 {
+		return ErrTestJobNotFound
+	}
+	return nil
+}
+
+// ListActiveK8sJobs returns RUNNING jobs that are tracked against a Kubernetes Job for startup/periodic reconciliation.
+func (r *PostgresTestJobRepository) ListActiveK8sJobs(ctx context.Context) ([]models.TestJob, error) {
+	query := `
+		SELECT ` + testJobColumns + `
+		FROM test_jobs
+		WHERE status = 'RUNNING' AND k8s_job_name <> ''
+		ORDER BY started_at ASC NULLS LAST, created_at ASC`
+	rows, err := r.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("list active k8s jobs: %w", err)
+	}
+	defer rows.Close()
+
+	var jobs []models.TestJob
+	for rows.Next() {
+		job, scanErr := scanTestJobRow(rows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("scan active k8s job: %w", scanErr)
+		}
+		jobs = append(jobs, job)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate active k8s jobs: %w", err)
+	}
+	return jobs, nil
+}
+
 func scanTestJobRow(row rowScanner) (models.TestJob, error) {
 	var job models.TestJob
 	var endpointID sql.NullString
@@ -373,6 +425,9 @@ func scanTestJobRow(row rowScanner) (models.TestJob, error) {
 		&job.Stdout,
 		&job.Stderr,
 		&exitCode,
+		&job.K8sNamespace,
+		&job.K8sJobName,
+		&job.K8sPodName,
 		&job.CreatedAt,
 		&startedAt,
 		&completedAt,

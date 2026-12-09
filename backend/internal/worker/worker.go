@@ -25,6 +25,11 @@ type JobExecutor interface {
 	Run(ctx context.Context, spec k6runner.ExecutionSpec) k6runner.RunResult
 }
 
+// JobReconciler reconciles active external jobs (such as Kubernetes Jobs) after a worker restart or crash.
+type JobReconciler interface {
+	ReconcileJob(ctx context.Context, job models.TestJob, spec k6runner.ExecutionSpec) (done bool, res k6runner.RunResult)
+}
+
 // TargetURLValidator re-validates a stored endpoint URL immediately before execution.
 type TargetURLValidator interface {
 	RevalidateForExecution(ctx context.Context, targetURL string) ([]netip.Addr, error)
@@ -33,14 +38,17 @@ type TargetURLValidator interface {
 // Worker claims QUEUED jobs from PostgreSQL, generates and executes k6 scripts,
 // tracks active cancellations, and persists execution outputs and status updates.
 type Worker struct {
-	jobRepo      repository.TestJobRepository
-	resultRepo   repository.TestResultRepository
-	configSvc    *service.TestConfigService
-	urlValidator TargetURLValidator
-	executor     JobExecutor
-	limits       config.TestLimitsConfig
-	pollInterval time.Duration
-	logger       *log.Logger
+	jobRepo           repository.TestJobRepository
+	resultRepo        repository.TestResultRepository
+	k8sStore          repository.K8sMetadataStore
+	reconciler        JobReconciler
+	configSvc         *service.TestConfigService
+	urlValidator      TargetURLValidator
+	executor          JobExecutor
+	limits            config.TestLimitsConfig
+	pollInterval      time.Duration
+	reconcileInterval time.Duration
+	logger            *log.Logger
 
 	notifyCh chan struct{}
 
@@ -52,6 +60,11 @@ type Worker struct {
 // SetResultRepository attaches persistence for parsed k6 performance metrics.
 func (w *Worker) SetResultRepository(repo repository.TestResultRepository) {
 	w.resultRepo = repo
+}
+
+// SetReconcileInterval sets how often orphaned external (Kubernetes) jobs are reconciled with PostgreSQL.
+func (w *Worker) SetReconcileInterval(d time.Duration) {
+	w.reconcileInterval = d
 }
 
 // NewWorker constructs a background test execution Worker.
@@ -73,7 +86,7 @@ func NewWorker(
 	if logger == nil {
 		logger = log.Default()
 	}
-	return &Worker{
+	w := &Worker{
 		jobRepo:       jobRepo,
 		configSvc:     configSvc,
 		urlValidator:  urlValidator,
@@ -84,6 +97,13 @@ func NewWorker(
 		notifyCh:      make(chan struct{}, 1),
 		activeCancels: make(map[string]context.CancelFunc),
 	}
+	if store, ok := jobRepo.(repository.K8sMetadataStore); ok {
+		w.k8sStore = store
+	}
+	if rec, ok := executor.(JobReconciler); ok {
+		w.reconciler = rec
+	}
+	return w
 }
 
 // NotifyQueued wakes the worker loop immediately when a new job is enqueued.
@@ -119,6 +139,16 @@ func (w *Worker) Start(ctx context.Context) {
 	ticker := time.NewTicker(w.pollInterval)
 	defer ticker.Stop()
 
+	var reconcileCh <-chan time.Time
+	if w.reconciler != nil && w.k8sStore != nil && w.reconcileInterval > 0 {
+		if err := w.ReconcileOnce(ctx); err != nil && ctx.Err() == nil {
+			w.logger.Printf("initial kubernetes reconciliation error: %v", err)
+		}
+		reconcileTicker := time.NewTicker(w.reconcileInterval)
+		defer reconcileTicker.Stop()
+		reconcileCh = reconcileTicker.C
+	}
+
 	w.logger.Printf("test execution worker started (poll_interval=%s max_concurrent=%d)", w.pollInterval, maxWorkers)
 
 	for {
@@ -132,8 +162,47 @@ func (w *Worker) Start(ctx context.Context) {
 			return
 		case <-w.notifyCh:
 		case <-ticker.C:
+		case <-reconcileCh:
+			if err := w.ReconcileOnce(ctx); err != nil && ctx.Err() == nil {
+				w.logger.Printf("kubernetes reconciliation error: %v", err)
+			}
 		}
 	}
+}
+
+// ReconcileOnce inspects PostgreSQL RUNNING Kubernetes jobs not currently tracked in-memory
+// by this worker (for example after a backend crash/restart) and syncs terminal state + cleanup.
+func (w *Worker) ReconcileOnce(ctx context.Context) error {
+	if w.reconciler == nil || w.k8sStore == nil {
+		return nil
+	}
+	jobs, err := w.k8sStore.ListActiveK8sJobs(ctx)
+	if err != nil {
+		return err
+	}
+	for _, job := range jobs {
+		if w.isLocallyActive(job.ID) {
+			continue
+		}
+		var secrets service.ProtectedSecrets
+		if job.EncryptedSecrets != "" && w.configSvc != nil {
+			secrets, _ = w.configSvc.DecryptRawSecrets(job.EncryptedSecrets)
+		}
+		spec := buildExecutionSpec(job, secrets)
+		done, res := w.reconciler.ReconcileJob(ctx, job, spec)
+		if !done {
+			continue
+		}
+		w.saveJobOutcome(context.Background(), job.ID, res)
+	}
+	return nil
+}
+
+func (w *Worker) isLocallyActive(jobID string) bool {
+	w.mu.Lock()
+	_, ok := w.activeCancels[jobID]
+	w.mu.Unlock()
+	return ok
 }
 
 func (w *Worker) dispatchAvailable(ctx context.Context, sem chan struct{}) {
@@ -221,6 +290,10 @@ func (w *Worker) executeClaimedJob(parentCtx context.Context, job models.TestJob
 		spec.ResolvedIPs = append(spec.ResolvedIPs, ip.String())
 	}
 	res := w.executor.Run(jobCtx, spec)
+	w.saveJobOutcome(saveCtx, job.ID, res)
+}
+
+func (w *Worker) saveJobOutcome(saveCtx context.Context, jobID string, res k6runner.RunResult) {
 	exitCode := res.ExitCode
 
 	var targetStatus models.JobStatus
@@ -239,9 +312,9 @@ func (w *Worker) executeClaimedJob(parentCtx context.Context, job models.TestJob
 		targetStatus = models.JobStatusCompleted
 	}
 
-	updated, err := w.jobRepo.SaveExecutionResult(saveCtx, job.ID, targetStatus, res.Stdout, res.Stderr, &exitCode, errMsg)
+	updated, err := w.jobRepo.SaveExecutionResult(saveCtx, jobID, targetStatus, res.Stdout, res.Stderr, &exitCode, errMsg)
 	if err != nil {
-		w.logger.Printf("failed to save execution result for job id=%s: %v", job.ID, err)
+		w.logger.Printf("failed to save execution result for job id=%s: %v", jobID, err)
 		return
 	}
 

@@ -75,6 +75,9 @@ type TestJob struct {
 	Stdout           string                `json:"stdout,omitempty"`
 	Stderr           string                `json:"stderr,omitempty"`
 	ExitCode         *int                  `json:"exit_code,omitempty"`
+	K8sNamespace     string                `json:"k8s_namespace,omitempty"`
+	K8sJobName       string                `json:"k8s_job_name,omitempty"`
+	K8sPodName       string                `json:"k8s_pod_name,omitempty"`
 	CreatedAt        time.Time             `json:"created_at"`
 	StartedAt        *time.Time            `json:"started_at,omitempty"`
 	CompletedAt      *time.Time            `json:"completed_at,omitempty"`

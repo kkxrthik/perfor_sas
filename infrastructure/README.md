@@ -95,6 +95,30 @@ Set `K6_EXECUTION_MODE=local` in `backend/.env` and restart the Go backend to ru
 - **Network-level egress filtering:** Docker's default `bridge` network does not prevent containers from reaching host, LAN, or cloud metadata IP addresses by itself. In production, attach workers via `K6_WORKER_NETWORK` to a dedicated isolated Docker network enforced by host firewall / `iptables` / `nftables` or network policy rules that block RFC1918 private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), loopback (`127.0.0.0/8`, `::1/128`), link-local and cloud metadata (`169.254.0.0/16`, `fe80::/10`), and CGNAT (`100.64.0.0/10`) while allowing public HTTP/HTTPS egress.
 - **Control-plane / Docker socket isolation:** Keep the Docker daemon access restricted strictly to the backend worker host process (never mount the Docker socket into k6 worker containers).
 
+## Kubernetes Job Orchestration (`K6_EXECUTION_MODE=kubernetes`)
+
+PerTaaS can orchestrate each test execution as an isolated ephemeral Kubernetes `batch/v1` Job in a dedicated namespace (`pertaas-workers`).
+
+### Apply Cluster Manifests
+
+```bash
+kubectl apply -k infrastructure/k8s
+```
+
+The manifests provision:
+
+- **Namespace (`infrastructure/k8s/namespace.yaml`):** `pertaas-workers` with Pod Security Admission (`enforce: restricted`, `audit: restricted`, `warn: restricted`).
+- **Least-Privilege RBAC (`infrastructure/k8s/rbac.yaml`):**
+  - `pertaas-backend` ServiceAccount bound to a namespace-scoped `Role` (`jobs`, `pods`, `pods/log`, and `secrets` in `pertaas-workers` only).
+  - `pertaas-k6-worker` ServiceAccount with `automountServiceAccountToken: false` and zero RBAC permissions.
+- **NetworkPolicy (`infrastructure/k8s/networkpolicy.yaml`):** Blocks all ingress, allows DNS (`53/UDP`, `53/TCP` to `kube-system`), and allows public HTTP/HTTPS egress (`80/TCP`, `443/TCP`) while blocking RFC1918 private networks, loopback, link-local/metadata (`169.254.0.0/16`), and CGNAT (`100.64.0.0/10`).
+- **Quota & Limits (`infrastructure/k8s/limits.yaml`):** Namespace `LimitRange` and `ResourceQuota`.
+
+### Backend Configuration & Lifecycle
+
+- Set `K6_EXECUTION_MODE=kubernetes` and configure `K8S_NAMESPACE`, `K8S_IN_CLUSTER`, `K8S_KUBECONFIG`, `K8S_CONTEXT`, `K8S_WORKER_IMAGE`, resource requests/limits (`K8S_WORKER_CPU_*`, `K8S_WORKER_MEMORY_*`), `K8S_JOB_TTL_SECONDS`, and `K8S_RECONCILE_INTERVAL` in `backend/.env`.
+- Each claimed test creates an immutable Kubernetes `Secret` containing the deterministic generated k6 script (never raw user JS or Pod env/CLI credentials), launches a hardened `batch/v1` Job (`runAsNonRoot: true`, UID/GID `12345`, `readOnlyRootFilesystem: true`, dropped `ALL` capabilities, `seccompProfile: RuntimeDefault`, `backoffLimit: 0`, `activeDeadlineSeconds`), records `k8s_namespace`, `k8s_job_name`, and `k8s_pod_name` on `test_jobs`, collects redacted Pod logs and metrics, and cleans up Jobs, Pods, and Secrets on completion, failure, timeout, cancellation, or crash reconciliation.
+
 ## Planned Components
 
 - **Docker**: Container definitions for the React frontend, Go backend API, and k6 test runner workers.
