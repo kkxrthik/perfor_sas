@@ -378,6 +378,20 @@ func (r *PostgresTestJobRepository) UpdateK8sMetadata(ctx context.Context, jobID
 	return nil
 }
 
+// CountQueueAndActive returns the current number of QUEUED and RUNNING test jobs in PostgreSQL.
+func (r *PostgresTestJobRepository) CountQueueAndActive(ctx context.Context) (queued int, active int, err error) {
+	query := `
+		SELECT
+			COALESCE(COUNT(*) FILTER (WHERE status = 'QUEUED'), 0),
+			COALESCE(COUNT(*) FILTER (WHERE status = 'RUNNING'), 0)
+		FROM test_jobs
+		WHERE status IN ('QUEUED', 'RUNNING')`
+	if err := r.db.QueryRowContext(ctx, query).Scan(&queued, &active); err != nil {
+		return 0, 0, fmt.Errorf("count queued and active jobs: %w", err)
+	}
+	return queued, active, nil
+}
+
 // ListActiveK8sJobs returns RUNNING jobs that are tracked against a Kubernetes Job for startup/periodic reconciliation.
 func (r *PostgresTestJobRepository) ListActiveK8sJobs(ctx context.Context) ([]models.TestJob, error) {
 	query := `

@@ -14,6 +14,7 @@ import (
 	"github.com/kkxrthik/perfor_sas/backend/internal/database"
 	"github.com/kkxrthik/perfor_sas/backend/internal/handlers"
 	"github.com/kkxrthik/perfor_sas/backend/internal/k6runner"
+	"github.com/kkxrthik/perfor_sas/backend/internal/metrics"
 	"github.com/kkxrthik/perfor_sas/backend/internal/middleware"
 	"github.com/kkxrthik/perfor_sas/backend/internal/repository"
 	"github.com/kkxrthik/perfor_sas/backend/internal/routes"
@@ -89,12 +90,20 @@ func main() {
 	testResultSvc := service.NewTestResultService(testJobRepo, testResultRepo)
 	testResultHandler := handlers.NewTestResultHandler(testResultSvc)
 
+	var queueReader metrics.JobQueueCountReader
+	if qr, ok := testJobRepo.(metrics.JobQueueCountReader); ok {
+		queueReader = qr
+	}
+	metricsCollector := metrics.NewCollector(queueReader)
+
 	var execWorker *worker.Worker
 	if testJobRepo != nil && cfg.K6.WorkerEnabled {
 		var runner worker.JobExecutor
 		switch cfg.K6.ExecutionMode {
 		case "local":
-			runner = k6runner.NewRunner(cfg.K6)
+			localRunner := k6runner.NewRunner(cfg.K6)
+			localRunner.SetResourceRecorder(metricsCollector)
+			runner = localRunner
 		case "kubernetes":
 			k8sClient, k8sErr := k6runner.NewK8sClientset(cfg.K8s)
 			if k8sErr != nil {
@@ -107,26 +116,30 @@ func main() {
 			}
 			runner = k8sRunner
 		default:
-			runner = k6runner.NewDockerRunner(cfg.K6)
+			dockerRunner := k6runner.NewDockerRunner(cfg.K6)
+			dockerRunner.SetResourceRecorder(metricsCollector)
+			runner = dockerRunner
 		}
 		execWorker = worker.NewWorker(testJobRepo, testConfigSvc, urlValidator, runner, cfg.TestLimits, cfg.K6.WorkerPollInterval, logger)
 		if cfg.K6.ExecutionMode == "kubernetes" {
 			execWorker.SetReconcileInterval(cfg.K8s.ReconcileInterval)
 		}
+		execWorker.SetMetricsCollector(metricsCollector, cfg.K6.ExecutionMode)
 		execWorker.SetResultRepository(testResultRepo)
 		testJobSvc.SetExecutionHooks(execWorker)
 	}
 
 	healthService := service.NewHealthServiceWithDeps(cfg.ServiceName, dbPinger, nil)
 	router := routes.NewRouterWithDeps(routes.RouterDeps{
-		Health:        handlers.NewHealthHandler(healthService),
-		Ready:         handlers.NewReadyHandler(healthService),
-		Auth:          authHandler,
-		Applications:  appHandler,
-		TestConfigs:   testConfigHandler,
-		TestJobs:      testJobHandler,
-		TestResults:   testResultHandler,
-		Authenticator: authenticator,
+		Health:           handlers.NewHealthHandler(healthService),
+		Ready:            handlers.NewReadyHandler(healthService),
+		MetricsCollector: metricsCollector,
+		Auth:             authHandler,
+		Applications:     appHandler,
+		TestConfigs:      testConfigHandler,
+		TestJobs:         testJobHandler,
+		TestResults:      testResultHandler,
+		Authenticator:    authenticator,
 	}, cfg, logger)
 
 	server := &http.Server{

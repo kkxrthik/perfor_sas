@@ -1,0 +1,110 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short", "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] } }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "id": 1,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "targets": [{ "expr": "sum(pertaas_running_workers)", "legendFormat": "Running", "refId": "A" }],
+      "title": "Running Workers",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "percent", "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 70 }, { "color": "red", "value": 90 }] } }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "id": 2,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "targets": [{ "expr": "sum(pertaas_worker_cpu_usage_percent) or vector(0)", "legendFormat": "CPU %", "refId": "A" }],
+      "title": "Active Worker CPU Usage",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "bytes", "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] } }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "id": 3,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "targets": [{ "expr": "sum(pertaas_worker_memory_usage_bytes) or vector(0)", "legendFormat": "Memory", "refId": "A" }],
+      "title": "Active Worker Memory Usage",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s", "thresholds": { "mode": "absolute", "steps": [{ "color": "purple", "value": null }] } }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "id": 4,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "targets": [{ "expr": "sum(increase(pertaas_worker_cpu_seconds_total[15m])) or vector(0)", "legendFormat": "CPU-s", "refId": "A" }],
+      "title": "Worker CPU Time Consumed (15m)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "percent" }, "overrides": [{ "matcher": { "id": "byRegexp", "options": ".*CPU-s/s.*" }, "properties": [{ "id": "unit", "value": "short" }, { "id": "custom.axisPlacement", "value": "right" }] }] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "id": 5,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "pertaas_worker_cpu_usage_percent", "legendFormat": "Live CPU % ({{execution_mode}})", "refId": "A" },
+        { "expr": "sum by (execution_mode) (rate(pertaas_worker_cpu_seconds_total[1m]))", "legendFormat": "CPU-s/s ({{execution_mode}})", "refId": "B" }
+      ],
+      "title": "Worker CPU Usage by Execution Mode",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "id": 6,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "pertaas_worker_memory_usage_bytes", "legendFormat": "Live Memory ({{execution_mode}})", "refId": "A" },
+        { "expr": "histogram_quantile(0.95, sum by (le, execution_mode) (rate(pertaas_worker_peak_memory_bytes_bucket[15m])))", "legendFormat": "Peak Memory P95 ({{execution_mode}})", "refId": "B" }
+      ],
+      "title": "Worker Memory Usage & Peak P95 by Mode",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "percent" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "id": 7,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "(sum by (name) (rate(container_cpu_usage_seconds_total{name=~\"pertaas-k6-.*\"}[1m])) * 100) or (sum by (pod) (rate(container_cpu_usage_seconds_total{namespace=\"pertaas-workers\",container=\"k6-worker\"}[1m])) * 100)", "legendFormat": "{{name}}{{pod}}", "refId": "A" }
+      ],
+      "title": "Container/Pod Worker CPU Rate (cAdvisor)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "id": 8,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "container_memory_working_set_bytes{name=~\"pertaas-k6-.*\"} or container_memory_working_set_bytes{namespace=\"pertaas-workers\",container=\"k6-worker\"}", "legendFormat": "{{name}}{{pod}}", "refId": "A" }
+      ],
+      "title": "Container/Pod Worker Working Set Memory (cAdvisor)",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "tags": ["pertaas", "infrastructure", "workers"],
+  "templating": { "list": [] },
+  "time": { "from": "now-30m", "to": "now" },
+  "timezone": "browser",
+  "title": "PerTaaS - Worker Resource Usage",
+  "uid": "pertaas-worker-resources",
+  "version": 1
+}

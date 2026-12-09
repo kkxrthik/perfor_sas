@@ -119,6 +119,42 @@ The manifests provision:
 - Set `K6_EXECUTION_MODE=kubernetes` and configure `K8S_NAMESPACE`, `K8S_IN_CLUSTER`, `K8S_KUBECONFIG`, `K8S_CONTEXT`, `K8S_WORKER_IMAGE`, resource requests/limits (`K8S_WORKER_CPU_*`, `K8S_WORKER_MEMORY_*`), `K8S_JOB_TTL_SECONDS`, and `K8S_RECONCILE_INTERVAL` in `backend/.env`.
 - Each claimed test creates an immutable Kubernetes `Secret` containing the deterministic generated k6 script (never raw user JS or Pod env/CLI credentials), launches a hardened `batch/v1` Job (`runAsNonRoot: true`, UID/GID `12345`, `readOnlyRootFilesystem: true`, dropped `ALL` capabilities, `seccompProfile: RuntimeDefault`, `backoffLimit: 0`, `activeDeadlineSeconds`), records `k8s_namespace`, `k8s_job_name`, and `k8s_pod_name` on `test_jobs`, collects redacted Pod logs and metrics, and cleans up Jobs, Pods, and Secrets on completion, failure, timeout, cancellation, or crash reconciliation.
 
+## Prometheus Monitoring & Grafana Dashboards
+
+PerTaaS separates platform infrastructure telemetry from user target application performance summaries:
+
+- **Prometheus (time-series infrastructure metrics):** Scrapes `GET /metrics` on the Go backend (`pertaas-backend`) and container resource metrics from cAdvisor (`cadvisor:8080` locally, or kubelet cAdvisor via [prometheus-k8s.yml](prometheus/prometheus-k8s.yml) in Kubernetes).
+- **PostgreSQL (final test summaries):** Stores final user test execution outputs and target HTTP metrics (`test_results`), never high-frequency platform monitoring samples.
+
+### Collected Metrics (`GET /metrics`)
+
+- `pertaas_backend_requests_total` (`method`, `route`, `status`)
+- `pertaas_backend_request_duration_seconds` (`method`, `route`, `status`)
+- `pertaas_backend_errors_total` (`method`, `route`, `status`, `error_class`)
+- `pertaas_backend_in_flight_requests`
+- `pertaas_active_test_jobs`, `pertaas_queued_test_jobs`, `pertaas_db_up`
+- `pertaas_running_workers` (`execution_mode`)
+- `pertaas_worker_failures_total` (`execution_mode`, `reason`)
+- `pertaas_test_jobs_finished_total` (`execution_mode`, `status`)
+- `pertaas_job_execution_duration_seconds` (`execution_mode`, `status`)
+- `pertaas_worker_cpu_usage_percent`, `pertaas_worker_cpu_seconds_total`, `pertaas_worker_memory_usage_bytes`, `pertaas_worker_peak_memory_bytes` (`execution_mode`)
+- Standard Go runtime (`go_*`) and process (`process_*`) metrics
+
+### Start Monitoring Stack
+
+```bash
+cd infrastructure
+docker compose up -d
+```
+
+- **Prometheus UI:** `http://localhost:9090` ([prometheus.yml](prometheus/prometheus.yml))
+- **Grafana UI:** `http://localhost:3000` (default credentials configured via `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD`)
+- **Provisioned Dashboards** ([grafana/dashboards](grafana/dashboards)):
+  1. `PerTaaS - Backend Health`
+  2. `PerTaaS - Test Job Execution`
+  3. `PerTaaS - Worker Resource Usage`
+  4. `PerTaaS - Platform Performance`
+
 ## Planned Components
 
 - **Docker**: Container definitions for the React frontend, Go backend API, and k6 test runner workers.

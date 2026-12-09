@@ -38,7 +38,13 @@ type RunResult struct {
 
 // Runner executes generated k6 scripts inside isolated temporary directories using os/exec.
 type Runner struct {
-	cfg config.K6Config
+	cfg       config.K6Config
+	resources WorkerResourceRecorder
+}
+
+// SetResourceRecorder attaches optional worker CPU and memory telemetry recording.
+func (r *Runner) SetResourceRecorder(rec WorkerResourceRecorder) {
+	r.resources = rec
 }
 
 // NewRunner constructs a k6 Runner from K6Config.
@@ -110,6 +116,13 @@ func (r *Runner) Run(ctx context.Context, spec ExecutionSpec) RunResult {
 
 	runErr := cmd.Run()
 	endedAt := time.Now().UTC()
+	if r.resources != nil && cmd.ProcessState != nil {
+		cpuSeconds := cmd.ProcessState.UserTime().Seconds() + cmd.ProcessState.SystemTime().Seconds()
+		peakMem := processPeakMemoryBytes(cmd.ProcessState)
+		if cpuSeconds > 0 || peakMem > 0 {
+			r.resources.ObserveWorkerResourceUsage("local", cpuSeconds, peakMem)
+		}
+	}
 	stdout := stdoutBuf.String()
 	stderr := stderrBuf.String()
 	summaryJSON, _ := os.ReadFile(summaryPath)

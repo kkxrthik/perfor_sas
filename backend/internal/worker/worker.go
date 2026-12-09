@@ -14,6 +14,7 @@ import (
 
 	"github.com/kkxrthik/perfor_sas/backend/internal/config"
 	"github.com/kkxrthik/perfor_sas/backend/internal/k6runner"
+	"github.com/kkxrthik/perfor_sas/backend/internal/metrics"
 	"github.com/kkxrthik/perfor_sas/backend/internal/models"
 	"github.com/kkxrthik/perfor_sas/backend/internal/repository"
 	"github.com/kkxrthik/perfor_sas/backend/internal/security"
@@ -48,6 +49,8 @@ type Worker struct {
 	limits            config.TestLimitsConfig
 	pollInterval      time.Duration
 	reconcileInterval time.Duration
+	executionMode     string
+	metrics           *metrics.Collector
 	logger            *log.Logger
 
 	notifyCh chan struct{}
@@ -65,6 +68,12 @@ func (w *Worker) SetResultRepository(repo repository.TestResultRepository) {
 // SetReconcileInterval sets how often orphaned external (Kubernetes) jobs are reconciled with PostgreSQL.
 func (w *Worker) SetReconcileInterval(d time.Duration) {
 	w.reconcileInterval = d
+}
+
+// SetMetricsCollector attaches Prometheus infrastructure metrics recording for worker lifecycle events.
+func (w *Worker) SetMetricsCollector(collector *metrics.Collector, executionMode string) {
+	w.metrics = collector
+	w.executionMode = executionMode
 }
 
 // NewWorker constructs a background test execution Worker.
@@ -193,7 +202,7 @@ func (w *Worker) ReconcileOnce(ctx context.Context) error {
 		if !done {
 			continue
 		}
-		w.saveJobOutcome(context.Background(), job.ID, res)
+		w.saveJobOutcome(context.Background(), job.ID, res, false, 0)
 	}
 	return nil
 }
@@ -261,6 +270,12 @@ func (w *Worker) executeClaimedJob(parentCtx context.Context, job models.TestJob
 		w.unregisterCancel(job.ID)
 	}()
 
+	execStart := time.Now()
+	if w.metrics != nil {
+		w.metrics.RecordJobClaimed()
+		w.metrics.RecordWorkerStarted(w.executionMode)
+	}
+
 	w.logger.Printf("executing job id=%s method=%s vus=%d duration=%ds", job.ID, job.Configuration.Method, job.Configuration.VirtualUsers, job.Configuration.DurationSeconds)
 
 	saveCtx := context.Background()
@@ -268,20 +283,20 @@ func (w *Worker) executeClaimedJob(parentCtx context.Context, job models.TestJob
 	var secrets service.ProtectedSecrets
 	if job.EncryptedSecrets != "" {
 		if w.configSvc == nil {
-			w.failJob(saveCtx, job.ID, nil, "", "", "secret decryption service unavailable")
+			w.failJob(saveCtx, job.ID, nil, "", "", "secret decryption service unavailable", "decrypt_error", time.Since(execStart))
 			return
 		}
 		var err error
 		secrets, err = w.configSvc.DecryptRawSecrets(job.EncryptedSecrets)
 		if err != nil {
-			w.failJob(saveCtx, job.ID, nil, "", "", "failed to decrypt job authentication configuration")
+			w.failJob(saveCtx, job.ID, nil, "", "", "failed to decrypt job authentication configuration", "decrypt_error", time.Since(execStart))
 			return
 		}
 	}
 
 	validatedIPs, err := w.urlValidator.RevalidateForExecution(jobCtx, job.Configuration.URL)
 	if err != nil {
-		w.failJob(saveCtx, job.ID, nil, "", "", fmt.Sprintf("target URL validation failed prior to execution: %v", err))
+		w.failJob(saveCtx, job.ID, nil, "", "", fmt.Sprintf("target URL validation failed prior to execution: %v", err), "validation_error", time.Since(execStart))
 		return
 	}
 
@@ -290,14 +305,15 @@ func (w *Worker) executeClaimedJob(parentCtx context.Context, job models.TestJob
 		spec.ResolvedIPs = append(spec.ResolvedIPs, ip.String())
 	}
 	res := w.executor.Run(jobCtx, spec)
-	w.saveJobOutcome(saveCtx, job.ID, res)
+	w.saveJobOutcome(saveCtx, job.ID, res, true, time.Since(execStart))
 }
 
-func (w *Worker) saveJobOutcome(saveCtx context.Context, jobID string, res k6runner.RunResult) {
+func (w *Worker) saveJobOutcome(saveCtx context.Context, jobID string, res k6runner.RunResult, isLocalExecution bool, elapsed time.Duration) {
 	exitCode := res.ExitCode
 
 	var targetStatus models.JobStatus
 	var errMsg string
+	var failureReason string
 	switch {
 	case res.Cancelled:
 		targetStatus = models.JobStatusCancelled
@@ -305,11 +321,28 @@ func (w *Worker) saveJobOutcome(saveCtx context.Context, jobID string, res k6run
 	case res.TimedOut:
 		targetStatus = models.JobStatusTimedOut
 		errMsg = "test execution timed out"
+		failureReason = "timeout"
 	case res.Err != nil:
 		targetStatus = models.JobStatusFailed
 		errMsg = res.Err.Error()
+		failureReason = "execution_error"
+		if !isLocalExecution {
+			failureReason = "reconcile_error"
+		}
 	default:
 		targetStatus = models.JobStatusCompleted
+	}
+
+	if w.metrics != nil {
+		dur := elapsed
+		if dur <= 0 && !res.StartedAt.IsZero() && !res.EndedAt.IsZero() {
+			dur = res.EndedAt.Sub(res.StartedAt)
+		}
+		if isLocalExecution {
+			w.metrics.RecordWorkerFinished(w.executionMode, string(targetStatus), failureReason, dur)
+		} else if failureReason != "" {
+			w.metrics.RecordWorkerFailure(w.executionMode, failureReason)
+		}
 	}
 
 	updated, err := w.jobRepo.SaveExecutionResult(saveCtx, jobID, targetStatus, res.Stdout, res.Stderr, &exitCode, errMsg)
@@ -388,7 +421,10 @@ func (w *Worker) persistParsedMetrics(ctx context.Context, job models.TestJob, r
 	}
 }
 
-func (w *Worker) failJob(ctx context.Context, jobID string, exitCode *int, stdout, stderr, reason string) {
+func (w *Worker) failJob(ctx context.Context, jobID string, exitCode *int, stdout, stderr, reason, failureReason string, elapsed time.Duration) {
+	if w.metrics != nil {
+		w.metrics.RecordWorkerFinished(w.executionMode, string(models.JobStatusFailed), failureReason, elapsed)
+	}
 	if _, err := w.jobRepo.SaveExecutionResult(ctx, jobID, models.JobStatusFailed, stdout, stderr, exitCode, reason); err != nil {
 		w.logger.Printf("failed to record failure for job id=%s: %v", jobID, err)
 	}

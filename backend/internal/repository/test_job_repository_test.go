@@ -74,6 +74,14 @@ func TestPostgresTestJobRepositoryClaimLocking(t *testing.T) {
 		}
 	}
 
+	queuedAfterEnqueue, activeAfterEnqueue, err := jobRepo.CountQueueAndActive(ctx)
+	if err != nil {
+		t.Fatalf("CountQueueAndActive() after enqueue error: %v", err)
+	}
+	if queuedAfterEnqueue < totalJobs {
+		t.Fatalf("CountQueueAndActive() queued = %d, want >= %d", queuedAfterEnqueue, totalJobs)
+	}
+
 	var wg sync.WaitGroup
 	claimedCh := make(chan string, totalJobs*2)
 	for w := 0; w < 8; w++ {
@@ -105,5 +113,13 @@ func TestPostgresTestJobRepositoryClaimLocking(t *testing.T) {
 	}
 	if len(claimed) != totalJobs {
 		t.Fatalf("claimed %d unique jobs from PostgreSQL, want %d", len(claimed), totalJobs)
+	}
+
+	_, activeAfterClaim, err := jobRepo.CountQueueAndActive(ctx)
+	if err != nil {
+		t.Fatalf("CountQueueAndActive() after claim error: %v", err)
+	}
+	if activeAfterClaim < totalJobs && activeAfterClaim <= activeAfterEnqueue {
+		t.Fatalf("CountQueueAndActive() active = %d (before=%d), expected increase after claiming %d jobs", activeAfterClaim, activeAfterEnqueue, totalJobs)
 	}
 }

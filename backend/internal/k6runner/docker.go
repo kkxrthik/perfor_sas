@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,7 +20,15 @@ import (
 
 // DockerRunner runs one k6 test in a disposable, resource-limited container.
 // The generated script is mounted read-only at /work and summary output is written to /out.
-type DockerRunner struct{ cfg config.K6Config }
+type DockerRunner struct {
+	cfg       config.K6Config
+	resources WorkerResourceRecorder
+}
+
+// SetResourceRecorder attaches optional worker CPU and memory telemetry recording.
+func (r *DockerRunner) SetResourceRecorder(rec WorkerResourceRecorder) {
+	r.resources = rec
+}
 
 func NewDockerRunner(cfg config.K6Config) *DockerRunner {
 	if cfg.DockerBinary == "" {
@@ -133,7 +142,24 @@ func (r *DockerRunner) Run(ctx context.Context, spec ExecutionSpec) RunResult {
 	var stdoutBuf, stderrBuf limitedBuffer
 	stdoutBuf.max, stderrBuf.max = maxCapturedOutputBytes, maxCapturedOutputBytes
 	cmd.Stdout, cmd.Stderr = &stdoutBuf, &stderrBuf
+
+	jobKey := spec.JobID
+	if jobKey == "" {
+		jobKey = name
+	}
+	var sampleWG sync.WaitGroup
+	sampleCtx, sampleCancel := context.WithCancel(runCtx)
+	if r.resources != nil {
+		sampleWG.Add(1)
+		go func() {
+			defer sampleWG.Done()
+			r.sampleDockerContainerStats(sampleCtx, name, jobKey)
+		}()
+	}
+
 	runErr := cmd.Run()
+	sampleCancel()
+	sampleWG.Wait()
 	ended := time.Now().UTC()
 	stdout, stderr := redactOutput(stdoutBuf.String(), spec), redactOutput(stderrBuf.String(), spec)
 	summary, sumErr := os.ReadFile(filepath.Join(outDir, "summary.json"))
@@ -165,6 +191,71 @@ func removeContainer(dockerBinary, name string) {
 	rmCtx, rmCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer rmCancel()
 	_ = exec.CommandContext(rmCtx, dockerBinary, "rm", "-f", name).Run()
+}
+
+func (r *DockerRunner) sampleDockerContainerStats(ctx context.Context, containerName, jobKey string) {
+	var (
+		totalCPUSeconds float64
+		peakMemBytes    uint64
+		lastSample      = time.Now()
+	)
+	defer func() {
+		r.resources.ClearWorkerResources("docker", jobKey)
+		if totalCPUSeconds > 0 || peakMemBytes > 0 {
+			r.resources.ObserveWorkerResourceUsage("docker", totalCPUSeconds, peakMemBytes)
+		}
+	}()
+
+	pollOnce := func() {
+		cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(
+			cmdCtx,
+			r.cfg.DockerBinary,
+			"stats",
+			"--no-stream",
+			"--format",
+			"{{.CPUPerc}}|{{.MemUsage}}",
+			containerName,
+		).Output()
+		if err != nil {
+			return
+		}
+		cpuPct, memBytes, ok := ParseDockerStatsLine(string(out))
+		if !ok {
+			return
+		}
+		now := time.Now()
+		elapsed := now.Sub(lastSample).Seconds()
+		lastSample = now
+		if elapsed > 0 && cpuPct > 0 {
+			totalCPUSeconds += (cpuPct / 100.0) * elapsed
+		}
+		if memBytes > peakMemBytes {
+			peakMemBytes = memBytes
+		}
+		r.resources.UpdateWorkerResources("docker", jobKey, cpuPct, memBytes)
+	}
+
+	initialTimer := time.NewTimer(250 * time.Millisecond)
+	defer initialTimer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-initialTimer.C:
+		pollOnce()
+	}
+
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pollOnce()
+		}
+	}
 }
 
 func redactOutput(output string, spec ExecutionSpec) string {

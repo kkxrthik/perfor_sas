@@ -6,19 +6,22 @@ import (
 
 	"github.com/kkxrthik/perfor_sas/backend/internal/config"
 	"github.com/kkxrthik/perfor_sas/backend/internal/handlers"
+	"github.com/kkxrthik/perfor_sas/backend/internal/metrics"
 	"github.com/kkxrthik/perfor_sas/backend/internal/middleware"
 )
 
-// RouterDeps bundles optional route handlers and auth middleware dependencies.
+// RouterDeps bundles optional route handlers, metrics instrumentation, and auth middleware dependencies.
 type RouterDeps struct {
-	Health        *handlers.HealthHandler
-	Ready         *handlers.ReadyHandler
-	Auth          *handlers.AuthHandler
-	Applications  *handlers.ApplicationHandler
-	TestConfigs   *handlers.TestConfigHandler
-	TestJobs      *handlers.TestJobHandler
-	TestResults   *handlers.TestResultHandler
-	Authenticator middleware.TokenAuthenticator
+	Health           *handlers.HealthHandler
+	Ready            *handlers.ReadyHandler
+	Metrics          http.Handler
+	MetricsCollector *metrics.Collector
+	Auth             *handlers.AuthHandler
+	Applications     *handlers.ApplicationHandler
+	TestConfigs      *handlers.TestConfigHandler
+	TestJobs         *handlers.TestJobHandler
+	TestResults      *handlers.TestResultHandler
+	Authenticator    middleware.TokenAuthenticator
 }
 
 // NewRouter registers health routes and wraps them with core middleware.
@@ -59,6 +62,11 @@ func NewRouterWithDeps(deps RouterDeps, cfg config.Config, logger *log.Logger) h
 	}
 	if deps.Ready != nil {
 		mux.Handle("GET /health/ready", deps.Ready)
+	}
+	if deps.Metrics != nil {
+		mux.Handle("GET /metrics", deps.Metrics)
+	} else if deps.MetricsCollector != nil {
+		mux.Handle("GET /metrics", deps.MetricsCollector.Handler())
 	}
 
 	requireAuth := middleware.RequireAuth(deps.Authenticator)
@@ -108,6 +116,7 @@ func NewRouterWithDeps(deps RouterDeps, cfg config.Config, logger *log.Logger) h
 	return middleware.Chain(
 		mux,
 		middleware.RequestLogger(logger),
+		middleware.Metrics(deps.MetricsCollector),
 		middleware.CORS(cfg.CORSAllowedOrigins),
 		middleware.Recover(logger),
 	)
