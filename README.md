@@ -67,6 +67,14 @@ cd frontend
 npm run build
 ```
 
+- **Build the isolated k6 worker Docker image** (default execution mode `K6_EXECUTION_MODE=docker`):
+
+```bash
+docker build -f infrastructure/docker/k6-worker/Dockerfile -t pertaas-k6-worker:local .
+```
+
+See [infrastructure/README.md](infrastructure/README.md) for Docker worker environment variables, CPU/memory limits, `K6_EXECUTION_MODE=local` fallback, WSL2 troubleshooting, and production egress firewall requirements.
+
 ### 3. Backend
 
 ```bash

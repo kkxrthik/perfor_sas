@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 )
@@ -80,11 +81,13 @@ func GenerateScript(spec ExecutionSpec) (string, error) {
 		if parseErr != nil {
 			return "", fmt.Errorf("parse target URL: %w", parseErr)
 		}
-		hostsJSON, marshalErr := json.Marshal(map[string]string{parsedURL.Hostname(): spec.ResolvedIPs[0]})
-		if marshalErr != nil {
-			return "", fmt.Errorf("marshal validated DNS addresses: %w", marshalErr)
+		if hostname := parsedURL.Hostname(); hostname != "" && net.ParseIP(hostname) == nil {
+			hostsJSON, marshalErr := json.Marshal(map[string]string{hostname: spec.ResolvedIPs[0]})
+			if marshalErr != nil {
+				return "", fmt.Errorf("marshal validated DNS addresses: %w", marshalErr)
+			}
+			hostsLiteral = string(hostsJSON)
 		}
-		hostsLiteral = string(hostsJSON)
 	}
 
 	bodyLiteral := "null"

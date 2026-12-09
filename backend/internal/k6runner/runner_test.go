@@ -180,7 +180,7 @@ srv.serve_forever()
 		_, _ = cmd.Process.Wait()
 	})
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	var port string
 	for time.Now().Before(deadline) {
 		raw, readErr := os.ReadFile(portFile)

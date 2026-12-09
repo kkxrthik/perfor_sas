@@ -1,12 +1,14 @@
 package k6runner
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +18,7 @@ import (
 )
 
 // DockerRunner runs one k6 test in a disposable, resource-limited container.
-// The only mounted content is the generated script, mounted read-only.
+// The generated script is mounted read-only at /work and summary output is written to /out.
 type DockerRunner struct{ cfg config.K6Config }
 
 func NewDockerRunner(cfg config.K6Config) *DockerRunner {
@@ -41,77 +43,142 @@ func NewDockerRunner(cfg config.K6Config) *DockerRunner {
 	return &DockerRunner{cfg: cfg}
 }
 
+func (r *DockerRunner) buildRunArgs(name, workDir, outDir string, spec ExecutionSpec) []string {
+	args := []string{
+		"run",
+		"--name", name,
+	}
+	if spec.JobID != "" {
+		args = append(args, "--label", "pertaas.job_id="+spec.JobID)
+	}
+	args = append(args,
+		"--network", r.cfg.WorkerNetwork,
+		"--cpus", r.cfg.WorkerCPUs,
+		"--memory", r.cfg.WorkerMemory,
+		"--pids-limit", "128",
+		"--read-only",
+		"--cap-drop", "ALL",
+		"--security-opt", "no-new-privileges:true",
+		"--user", "12345:12345",
+		"--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+		"--mount", "type=bind,src="+workDir+",dst=/work,readonly",
+		"--mount", "type=bind,src="+outDir+",dst=/out",
+		r.cfg.WorkerImage,
+		"run",
+		"--quiet",
+		"--vus", strconv.Itoa(spec.VirtualUsers),
+		"--duration", fmt.Sprintf("%ds", spec.DurationSeconds),
+		"--summary-trend-stats", "avg,min,med,max,p(90),p(95),p(99)",
+		"--summary-time-unit", "ms",
+		"--summary-export", "/out/summary.json",
+		"--no-color",
+		"/work/test.js",
+	)
+	return args
+}
+
 func (r *DockerRunner) Run(ctx context.Context, spec ExecutionSpec) RunResult {
 	started := time.Now().UTC()
 	script, err := GenerateScript(spec)
 	if err != nil {
 		return RunResult{ExitCode: -1, StartedAt: started, EndedAt: time.Now().UTC(), Err: fmt.Errorf("generate k6 script: %w", err)}
 	}
-	dir, err := os.MkdirTemp("", "pertaas-worker-")
+	dirPrefix := "pertaas-worker-" + sanitizeDirPrefix(spec.JobID) + "-"
+	dir, err := os.MkdirTemp("", dirPrefix)
 	if err != nil {
 		return RunResult{ExitCode: -1, StartedAt: started, EndedAt: time.Now().UTC(), Err: fmt.Errorf("create worker config directory: %w", err)}
 	}
-	defer os.RemoveAll(dir)
-	if err = os.Chmod(dir, 0700); err == nil {
-		err = os.WriteFile(filepath.Join(dir, "test.js"), []byte(script), 0600)
+	defer removeDirWithRetry(dir)
+	if runtime.GOOS != "windows" {
+		if err = os.Chmod(dir, 0o700); err != nil {
+			return RunResult{ExitCode: -1, StartedAt: started, EndedAt: time.Now().UTC(), Err: fmt.Errorf("restrict worker directory permissions: %w", err)}
+		}
 	}
-	if err != nil {
+
+	workDir := filepath.Join(dir, "work")
+	outDir := filepath.Join(dir, "out")
+	if err = os.Mkdir(workDir, 0o755); err != nil {
+		return RunResult{ExitCode: -1, StartedAt: started, EndedAt: time.Now().UTC(), Err: fmt.Errorf("create worker script directory: %w", err)}
+	}
+	if err = os.Mkdir(outDir, 0o777); err != nil {
+		return RunResult{ExitCode: -1, StartedAt: started, EndedAt: time.Now().UTC(), Err: fmt.Errorf("create worker output directory: %w", err)}
+	}
+	if runtime.GOOS != "windows" {
+		if err = os.Chmod(outDir, 0o777); err != nil {
+			return RunResult{ExitCode: -1, StartedAt: started, EndedAt: time.Now().UTC(), Err: fmt.Errorf("set worker output directory permissions: %w", err)}
+		}
+	}
+	if err = os.WriteFile(filepath.Join(workDir, "test.js"), []byte(script), 0o644); err != nil {
 		return RunResult{ExitCode: -1, StartedAt: started, EndedAt: time.Now().UTC(), Err: fmt.Errorf("write worker script: %w", err)}
 	}
 
 	name := "pertaas-k6-" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	defer func() { _ = exec.Command(r.cfg.DockerBinary, "rm", "-f", name).Run() }()
+	defer removeContainer(r.cfg.DockerBinary, name)
+
 	total := time.Duration(spec.DurationSeconds+spec.TimeoutSeconds)*time.Second + r.cfg.ExecutionGracePeriod
 	runCtx, cancel := context.WithTimeout(ctx, total)
 	defer cancel()
-	args := []string{"run", "--name", name, "--network", r.cfg.WorkerNetwork,
-		"--cpus", r.cfg.WorkerCPUs, "--memory", r.cfg.WorkerMemory, "--pids-limit", "128",
-		"--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-		"--user", "12345:12345", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
-		"--mount", "type=bind,src=" + dir + ",dst=/work,readonly", r.cfg.WorkerImage,
-		"run", "--quiet", "--vus", strconv.Itoa(spec.VirtualUsers), "--duration", fmt.Sprintf("%ds", spec.DurationSeconds),
-		"--summary-trend-stats", "avg,min,med,max,p(90),p(95),p(99)", "--summary-time-unit", "ms",
-		"--summary-export", "/tmp/summary.json", "--no-color", "/work/test.js"}
+
+	args := r.buildRunArgs(name, workDir, outDir, spec)
 	cmd := exec.CommandContext(runCtx, r.cfg.DockerBinary, args...)
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Cancel = func() error {
+		removeContainer(r.cfg.DockerBinary, name)
+		if cmd.Process != nil {
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+
 	var stdoutBuf, stderrBuf limitedBuffer
 	stdoutBuf.max, stderrBuf.max = maxCapturedOutputBytes, maxCapturedOutputBytes
 	cmd.Stdout, cmd.Stderr = &stdoutBuf, &stderrBuf
 	runErr := cmd.Run()
 	ended := time.Now().UTC()
 	stdout, stderr := redactOutput(stdoutBuf.String(), spec), redactOutput(stderrBuf.String(), spec)
+	summary, sumErr := os.ReadFile(filepath.Join(outDir, "summary.json"))
+
 	if errors.Is(ctx.Err(), context.Canceled) {
-		return RunResult{Stdout: stdout, Stderr: stderr, ExitCode: -1, Cancelled: true, StartedAt: started, EndedAt: ended, Err: context.Canceled}
+		return RunResult{Stdout: stdout, Stderr: stderr, SummaryJSON: summary, ExitCode: extractExitCode(runErr), Cancelled: true, StartedAt: started, EndedAt: ended, Err: context.Canceled}
 	}
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-		return RunResult{Stdout: stdout, Stderr: stderr, ExitCode: -1, TimedOut: true, StartedAt: started, EndedAt: ended, Err: context.DeadlineExceeded}
+		return RunResult{Stdout: stdout, Stderr: stderr, SummaryJSON: summary, ExitCode: extractExitCode(runErr), TimedOut: true, StartedAt: started, EndedAt: ended, Err: context.DeadlineExceeded}
 	}
 	if runErr != nil {
 		code := extractExitCode(runErr)
 		if code == k6ExitThresholdsFailed {
 			// A threshold failure is a completed test; keep its summary when possible.
-			_ = exec.Command(r.cfg.DockerBinary, "cp", name+":/tmp/summary.json", filepath.Join(dir, "summary.json")).Run()
-			summary, _ := os.ReadFile(filepath.Join(dir, "summary.json"))
 			return RunResult{Stdout: stdout, Stderr: stderr, SummaryJSON: summary, ExitCode: code, ThresholdsFailed: true, StartedAt: started, EndedAt: ended}
 		}
-		return RunResult{Stdout: stdout, Stderr: stderr, ExitCode: code, StartedAt: started, EndedAt: ended, Err: fmt.Errorf("docker k6 worker failed: %w", runErr)}
+		return RunResult{Stdout: stdout, Stderr: stderr, SummaryJSON: summary, ExitCode: code, StartedAt: started, EndedAt: ended, Err: fmt.Errorf("docker k6 worker failed: %w", runErr)}
 	}
-	if err := exec.Command(r.cfg.DockerBinary, "cp", name+":/tmp/summary.json", filepath.Join(dir, "summary.json")).Run(); err != nil {
-		return RunResult{Stdout: stdout, Stderr: stderr, ExitCode: 0, StartedAt: started, EndedAt: ended, Err: fmt.Errorf("collect worker metrics: %w", err)}
+	if sumErr != nil {
+		return RunResult{Stdout: stdout, Stderr: stderr, ExitCode: 0, StartedAt: started, EndedAt: ended, Err: fmt.Errorf("read worker metrics: %w", sumErr)}
 	}
-	summary, err := os.ReadFile(filepath.Join(dir, "summary.json"))
-	if err != nil {
-		return RunResult{Stdout: stdout, Stderr: stderr, ExitCode: 0, StartedAt: started, EndedAt: ended, Err: fmt.Errorf("read worker metrics: %w", err)}
+	if len(bytes.TrimSpace(summary)) == 0 {
+		return RunResult{Stdout: stdout, Stderr: stderr, ExitCode: 0, StartedAt: started, EndedAt: ended, Err: errors.New("read worker metrics: empty summary output")}
 	}
 	return RunResult{Stdout: stdout, Stderr: stderr, SummaryJSON: summary, ExitCode: 0, StartedAt: started, EndedAt: ended}
 }
 
+func removeContainer(dockerBinary, name string) {
+	rmCtx, rmCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer rmCancel()
+	_ = exec.CommandContext(rmCtx, dockerBinary, "rm", "-f", name).Run()
+}
+
 func redactOutput(output string, spec ExecutionSpec) string {
-	for _, value := range spec.Headers {
-		if value != "" {
+	for key, value := range spec.Headers {
+		if value == "" {
+			continue
+		}
+		lowerKey := strings.ToLower(key)
+		isAuth := lowerKey == "authorization" || strings.Contains(lowerKey, "key") || strings.Contains(lowerKey, "token") || strings.Contains(lowerKey, "secret")
+		if isAuth || len(value) >= 8 {
 			output = strings.ReplaceAll(output, value, "[REDACTED]")
 		}
 	}
-	if spec.Body != "" {
+	if len(spec.Body) >= 4 {
 		output = strings.ReplaceAll(output, spec.Body, "[REDACTED]")
 	}
 	if spec.URL != "" {

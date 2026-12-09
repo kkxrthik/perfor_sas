@@ -25,7 +25,14 @@ This directory holds containerization, local service orchestration, and Kubernet
    docker compose ps
    ```
 
-## k6 Worker Image
+## k6 Worker Image and Docker Execution
+
+### Requirements
+
+- Docker Desktop (Windows/macOS with Linux containers enabled) or Docker Engine (Linux).
+- Ensure the Docker daemon is running before starting the backend worker (`docker version` and `docker info` must succeed without errors).
+
+### Build the Worker Image
 
 Build the dedicated worker image from the repository root:
 
@@ -33,21 +40,60 @@ Build the dedicated worker image from the repository root:
 docker build -f infrastructure/docker/k6-worker/Dockerfile -t pertaas-k6-worker:local .
 ```
 
-Set `K6_EXECUTION_MODE=docker` in `backend/.env` to run each job in its own
-container. The backend invokes the Docker CLI; only a private, read-only job
-script directory is mounted. Each container runs as UID 12345 with a read-only
-root filesystem, no Linux capabilities, no-new-privileges, a PID cap, and CPU
-and memory limits. Output and the k6 summary are collected before the container
-is force-removed. `K6_EXECUTION_MODE=local` keeps the existing local k6 runner
-available for development.
+The image uses `grafana/k6:0.56.0`, pre-creates `/work` and `/out` owned by UID/GID `12345:12345`, runs as non-root `12345:12345`, and contains no application secrets or credentials.
 
-The worker network is configured by `K6_WORKER_NETWORK`. The default `bridge`
-supports local development. In production, set it to a dedicated Docker network
-whose host firewall blocks private, loopback, link-local, metadata, and other
-internal ranges while permitting the public internet. Docker does not provide
-per-container egress filtering on its default bridge. The backend also resolves
-and validates each destination, pins k6 to that validated address, and disables
-redirects to reduce DNS rebinding and redirect based SSRF.
+### Environment Variables (`backend/.env`)
+
+Copy `backend/.env.example` to `backend/.env` and verify the worker configuration (all values shown are defaults; never commit `backend/.env` or real credentials):
+
+- `K6_EXECUTION_MODE=docker`: Default isolated Docker worker mode (`local` switches back to the host/WSL k6 runner).
+- `DOCKER_BINARY=docker`: Docker CLI binary used by the backend.
+- `K6_WORKER_IMAGE=pertaas-k6-worker:local`: Container image executed for each test job.
+- `K6_WORKER_NETWORK=bridge`: Docker network attached to worker containers.
+- `K6_WORKER_CPUS=1.0`: CPU quota enforced per worker container (`--cpus`).
+- `K6_WORKER_MEMORY=512m`: Memory limit enforced per worker container (`--memory`).
+- `K6_EXECUTION_GRACE_PERIOD=15s`: Shutdown grace buffer added on top of test duration + request timeout.
+- `WORKER_ENABLED=true`: Enables the background PostgreSQL queue worker.
+- `WORKER_POLL_INTERVAL=1s`: Queue poll interval when idle.
+- `K6_BINARY_PATH=k6`, `K6_USE_WSL=auto`: Used only when `K6_EXECUTION_MODE=local`.
+
+### How Docker Execution Works
+
+1. The Go worker claims a `QUEUED` job via PostgreSQL `FOR UPDATE SKIP LOCKED`, decrypts any target credentials in memory, and re-validates the target URL and DNS resolution immediately before execution.
+2. `DockerRunner` creates a private per-job temporary directory on the host with a read-only script directory (`work/test.js`) and a summary output directory (`out/`).
+3. It runs one container per job with:
+   - `--read-only` root filesystem and `--tmpfs /tmp:rw,noexec,nosuid,size=64m`
+   - `--mount type=bind,src=<work>,dst=/work,readonly` and `--mount type=bind,src=<out>,dst=/out`
+   - `--cap-drop ALL` and `--security-opt no-new-privileges:true`
+   - `--user 12345:12345` (non-root)
+   - `--cpus`, `--memory`, and `--pids-limit 128`
+   - No Docker socket mount, no `--privileged`, and no credentials in container environment variables or CLI arguments
+   - k6 `options.hosts` pinning for the validated hostname IP and `redirects: 0`
+4. k6 writes metrics to `/out/summary.json`; stdout/stderr are redacted before persistence, and `DockerRunner` force-removes the container (`docker rm -f`) with a bounded timeout on completion, cancellation, timeout, failure, or graceful worker shutdown, and deletes the temporary host directory.
+
+### Switching to Local Execution
+
+Set `K6_EXECUTION_MODE=local` in `backend/.env` and restart the Go backend to run `k6` directly (or via `wsl.exe` on Windows when `K6_USE_WSL=auto`).
+
+### Troubleshooting Docker Desktop & WSL2 Connectivity
+
+- Verify the daemon and active context in Windows PowerShell:
+
+  ```powershell
+  docker context ls
+  docker version
+  docker info
+  ```
+
+- If `docker version` reports `npipe:////./pipe/docker_engine: Access is denied` or cannot connect to the daemon:
+  1. Ensure **Docker Desktop** is running (`Start-Process "C:\Program Files\Docker\Docker\Docker Desktop.exe"` or open Docker Desktop and wait for Engine running status).
+  2. In Docker Desktop **Settings -> General**, keep **Use the WSL 2 based engine** enabled; in **Settings -> Resources -> WSL Integration**, enable integration for your Ubuntu distro if running Linux/WSL commands.
+  3. Confirm the current Windows user has permission to read `%USERPROFILE%\.docker\config.json` and access the `docker-users` group / Docker Desktop named pipe (`//./pipe/docker_engine`), and switch context if needed (`docker context use desktop-linux`).
+
+### Remaining Production Security Requirements
+
+- **Network-level egress filtering:** Docker's default `bridge` network does not prevent containers from reaching host, LAN, or cloud metadata IP addresses by itself. In production, attach workers via `K6_WORKER_NETWORK` to a dedicated isolated Docker network enforced by host firewall / `iptables` / `nftables` or network policy rules that block RFC1918 private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), loopback (`127.0.0.0/8`, `::1/128`), link-local and cloud metadata (`169.254.0.0/16`, `fe80::/10`), and CGNAT (`100.64.0.0/10`) while allowing public HTTP/HTTPS egress.
+- **Control-plane / Docker socket isolation:** Keep the Docker daemon access restricted strictly to the backend worker host process (never mount the Docker socket into k6 worker containers).
 
 ## Planned Components
 

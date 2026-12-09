@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"strings"
 	"unicode/utf8"
 
@@ -41,10 +42,15 @@ func (p ProtectedSecrets) GoString() string {
 	return p.String()
 }
 
+// TargetValidator validates HTTP(S) target URLs against SSRF and DNS rebinding rules.
+type TargetValidator interface {
+	ValidateTarget(ctx context.Context, rawURL string) (string, []netip.Addr, error)
+}
+
 // TestConfigService validates, previews, encrypts, and persists performance test configurations.
 type TestConfigService struct {
 	repo      repository.TestConfigRepository
-	validator *security.URLValidator
+	validator TargetValidator
 	cipher    *security.SecretCipher
 	limits    config.TestLimitsConfig
 }
@@ -52,7 +58,7 @@ type TestConfigService struct {
 // NewTestConfigService creates a TestConfigService enforcing platform limits and secret encryption.
 func NewTestConfigService(
 	repo repository.TestConfigRepository,
-	validator *security.URLValidator,
+	validator TargetValidator,
 	cipher *security.SecretCipher,
 	limits config.TestLimitsConfig,
 ) *TestConfigService {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -24,13 +25,18 @@ type JobExecutor interface {
 	Run(ctx context.Context, spec k6runner.ExecutionSpec) k6runner.RunResult
 }
 
+// TargetURLValidator re-validates a stored endpoint URL immediately before execution.
+type TargetURLValidator interface {
+	RevalidateForExecution(ctx context.Context, targetURL string) ([]netip.Addr, error)
+}
+
 // Worker claims QUEUED jobs from PostgreSQL, generates and executes k6 scripts,
 // tracks active cancellations, and persists execution outputs and status updates.
 type Worker struct {
 	jobRepo      repository.TestJobRepository
 	resultRepo   repository.TestResultRepository
 	configSvc    *service.TestConfigService
-	urlValidator *security.URLValidator
+	urlValidator TargetURLValidator
 	executor     JobExecutor
 	limits       config.TestLimitsConfig
 	pollInterval time.Duration
@@ -52,7 +58,7 @@ func (w *Worker) SetResultRepository(repo repository.TestResultRepository) {
 func NewWorker(
 	jobRepo repository.TestJobRepository,
 	configSvc *service.TestConfigService,
-	urlValidator *security.URLValidator,
+	urlValidator TargetURLValidator,
 	executor JobExecutor,
 	limits config.TestLimitsConfig,
 	pollInterval time.Duration,
