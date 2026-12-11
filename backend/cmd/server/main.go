@@ -41,6 +41,7 @@ func main() {
 	var testConfigRepo repository.TestConfigRepository
 	var testJobRepo repository.TestJobRepository
 	var testResultRepo repository.TestResultRepository
+	var apiTokenRepo repository.APITokenRepository
 	db, err := database.OpenPool(cfg.DB)
 	if err != nil {
 		logger.Printf("warning: PostgreSQL pool not initialized (%v); /health/ready will report unavailable", err)
@@ -56,6 +57,7 @@ func main() {
 		testConfigRepo = repository.NewPostgresTestConfigRepository(db.SQL())
 		testJobRepo = repository.NewPostgresTestJobRepository(db.SQL())
 		testResultRepo = repository.NewPostgresTestResultRepository(db.SQL())
+		apiTokenRepo = repository.NewPostgresAPITokenRepository(db.SQL())
 
 		if pingErr := db.Ping(context.Background()); pingErr != nil {
 			logger.Printf("warning: initial PostgreSQL ping failed (%v); /health/ready will retry on requests", pingErr)
@@ -65,12 +67,14 @@ func main() {
 	}
 
 	var authHandler *handlers.AuthHandler
+	var apiTokenHandler *handlers.APITokenHandler
 	var authenticator middleware.TokenAuthenticator
 	if authSvc, authErr := service.NewAuthService(userRepo, cfg.Auth); authErr != nil {
 		logger.Printf("warning: authentication disabled (%v)", authErr)
 	} else {
 		authHandler = handlers.NewAuthHandler(authSvc)
-		authenticator = authSvc
+		apiTokenHandler = handlers.NewAPITokenHandler(service.NewAPITokenService(apiTokenRepo, userRepo))
+		authenticator = service.APITokenAuthenticator{JWT: authSvc, Repo: apiTokenRepo, Users: userRepo}
 	}
 
 	urlValidator := security.NewURLValidator()
@@ -135,6 +139,7 @@ func main() {
 		Ready:            handlers.NewReadyHandler(healthService),
 		MetricsCollector: metricsCollector,
 		Auth:             authHandler,
+		APITokens:        apiTokenHandler,
 		Applications:     appHandler,
 		TestConfigs:      testConfigHandler,
 		TestJobs:         testJobHandler,

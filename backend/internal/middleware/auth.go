@@ -54,6 +54,52 @@ func RequireAuth(authenticator TokenAuthenticator) Middleware {
 	}
 }
 
+// RequireScope restricts API tokens to the explicitly granted scope; JWT sessions remain unrestricted.
+func RequireScope(scope string) Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			identity, ok := AuthIdentityFromContext(r.Context())
+			if !ok {
+				writeUnauthorized(w)
+				return
+			}
+			if len(identity.Scopes) > 0 {
+				for _, granted := range identity.Scopes {
+					if granted == scope {
+						next.ServeHTTP(w, r)
+						return
+					}
+				}
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "API token lacks required scope: " + scope})
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// RequireUserSession prevents CI tokens from managing other API credentials.
+func RequireUserSession() Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			identity, ok := AuthIdentityFromContext(r.Context())
+			if !ok {
+				writeUnauthorized(w)
+				return
+			}
+			if identity.APIToken {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "API token management requires a user session"})
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 func extractBearerToken(header string) (string, bool) {
 	parts := strings.SplitN(strings.TrimSpace(header), " ", 2)
 	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {

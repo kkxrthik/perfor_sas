@@ -44,6 +44,8 @@ type AuthIdentity struct {
 	Email     string
 	TokenID   string
 	ExpiresAt time.Time
+	Scopes    []string
+	APIToken  bool
 }
 
 // AuthResult holds a newly issued JWT and sanitized user details.

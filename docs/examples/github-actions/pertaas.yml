@@ -1,0 +1,98 @@
+name: PerTaaS performance test
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_url:
+        description: HTTPS endpoint to test
+        required: true
+        type: string
+      virtual_users:
+        description: Virtual users (must be within the PerTaaS account quota)
+        required: true
+        default: "10"
+        type: string
+      duration_seconds:
+        description: Test duration in seconds
+        required: true
+        default: "30"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  performance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PERTAAS_API_URL: ${{ vars.PERTAAS_API_URL }}
+      PERTAAS_API_TOKEN: ${{ secrets.PERTAAS_API_TOKEN }}
+    steps:
+      - name: Validate configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$PERTAAS_API_URL" || -z "$PERTAAS_API_TOKEN" ]]; then
+            echo "Set the PERTAAS_API_URL repository variable and PERTAAS_API_TOKEN secret."
+            exit 1
+          fi
+          case "$PERTAAS_API_URL" in https://*) ;; *) echo "PER TAAS_API_URL must use HTTPS."; exit 1 ;; esac
+      - name: Submit, poll, and evaluate
+        shell: bash
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+          VUS: ${{ inputs.virtual_users }}
+          DURATION: ${{ inputs.duration_seconds }}
+        run: |
+          set -euo pipefail
+          api="${PERTAAS_API_URL%/}/api"
+          tmp="$(mktemp)"
+          trap 'rm -f "$tmp"' EXIT
+          request() {
+            local method="$1" path="$2" data="${3:-}" code
+            if [[ -n "$data" ]]; then
+              code="$(curl --silent --show-error --output "$tmp" --write-out '%{http_code}' \
+                --request "$method" --header "Authorization: Bearer ${PERTAAS_API_TOKEN}" \
+                --header 'Content-Type: application/json' --data "$data" "${api}${path}")" || { echo "Could not reach PerTaaS API."; exit 1; }
+            else
+              code="$(curl --silent --show-error --output "$tmp" --write-out '%{http_code}' \
+                --request "$method" --header "Authorization: Bearer ${PERTAAS_API_TOKEN}" "${api}${path}")" || { echo "Could not reach PerTaaS API."; exit 1; }
+            fi
+            if [[ ! "$code" =~ ^2 ]]; then
+              message="$(jq -r '.error // .message // "request rejected"' "$tmp" 2>/dev/null || true)"
+              echo "PerTaaS request failed (HTTP $code): $message"
+              exit 1
+            fi
+          }
+          payload="$(jq -n --arg url "$TARGET_URL" --argjson vus "$VUS" --argjson duration "$DURATION" \
+            '{name:"GitHub Actions",url:$url,method:"GET",virtual_users:$vus,duration_seconds:$duration,timeout_seconds:10,thresholds:{p95_latency_ms:500,p99_latency_ms:1000,max_error_rate:1}}')" || {
+              echo "Invalid numeric inputs: virtual_users and duration_seconds must be integers."; exit 1;
+            }
+          request POST /tests "$payload"
+          job_id="$(jq -r '.job.id // .job_id // empty' "$tmp")"
+          if [[ -z "$job_id" ]]; then echo "PerTaaS accepted the request but returned no job ID."; exit 1; fi
+          echo "PerTaaS job ID: $job_id"
+          echo "job_id=$job_id" >> "$GITHUB_OUTPUT"
+          deadline=$((SECONDS + 900))
+          while (( SECONDS < deadline )); do
+            request GET "/tests/$job_id"
+            status="$(jq -r '.job.status // empty' "$tmp")"
+            case "$status" in
+              QUEUED|RUNNING) sleep 10 ;;
+              COMPLETED) break ;;
+              FAILED|CANCELLED|TIMED_OUT) reason="$(jq -r '.job.error_message // "no details provided"' "$tmp")"; echo "PerTaaS job $status: $reason"; exit 1 ;;
+              *) echo "PerTaaS returned an unexpected job status: ${status:-missing}"; exit 1 ;;
+            esac
+          done
+          if [[ "$status" != COMPLETED ]]; then echo "Timed out waiting for PerTaaS job $job_id."; exit 1; fi
+          request GET "/tests/$job_id/results"
+          jq '{job_id,job_status,execution_succeeded,thresholds_passed,threshold_evaluation,results}' "$tmp"
+          if [[ "$(jq -r '.execution_succeeded' "$tmp")" != true ]]; then echo "PerTaaS execution did not succeed."; exit 1; fi
+          if [[ "$(jq -r '.thresholds_passed' "$tmp")" != true ]]; then
+            echo "Performance thresholds failed:"
+            jq -r '.threshold_evaluation.conditions[]? | select(.passed == false) | "- " + .label + ": " + .message' "$tmp"
+            exit 1
+          fi
+          echo "PerTaaS test completed and all configured thresholds passed."
+

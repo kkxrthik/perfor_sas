@@ -17,6 +17,7 @@ type RouterDeps struct {
 	Metrics          http.Handler
 	MetricsCollector *metrics.Collector
 	Auth             *handlers.AuthHandler
+	APITokens        *handlers.APITokenHandler
 	Applications     *handlers.ApplicationHandler
 	TestConfigs      *handlers.TestConfigHandler
 	TestJobs         *handlers.TestJobHandler
@@ -70,12 +71,20 @@ func NewRouterWithDeps(deps RouterDeps, cfg config.Config, logger *log.Logger) h
 	}
 
 	requireAuth := middleware.RequireAuth(deps.Authenticator)
+	runScope := middleware.RequireScope("tests:run")
+	readScope := middleware.RequireScope("tests:read")
+	userSession := middleware.RequireUserSession()
 
 	if deps.Auth != nil {
 		mux.HandleFunc("POST /api/auth/register", deps.Auth.Register)
 		mux.HandleFunc("POST /api/auth/login", deps.Auth.Login)
 		mux.Handle("POST /api/auth/logout", requireAuth(http.HandlerFunc(deps.Auth.Logout)))
 		mux.Handle("GET /api/auth/me", requireAuth(http.HandlerFunc(deps.Auth.Me)))
+	}
+	if deps.APITokens != nil {
+		mux.Handle("POST /api/auth/tokens", requireAuth(userSession(http.HandlerFunc(deps.APITokens.Create))))
+		mux.Handle("GET /api/auth/tokens", requireAuth(userSession(http.HandlerFunc(deps.APITokens.List))))
+		mux.Handle("DELETE /api/auth/tokens/{id}", requireAuth(userSession(http.HandlerFunc(deps.APITokens.Revoke))))
 	}
 
 	if deps.Applications != nil {
@@ -102,16 +111,16 @@ func NewRouterWithDeps(deps RouterDeps, cfg config.Config, logger *log.Logger) h
 	}
 
 	if deps.TestJobs != nil {
-		mux.Handle("POST /api/tests", requireAuth(http.HandlerFunc(deps.TestJobs.Submit)))
-		mux.Handle("GET /api/tests", requireAuth(http.HandlerFunc(deps.TestJobs.List)))
-		mux.Handle("GET /api/tests/{id}", requireAuth(http.HandlerFunc(deps.TestJobs.Get)))
-		mux.Handle("POST /api/tests/{id}/stop", requireAuth(http.HandlerFunc(deps.TestJobs.Stop)))
+		mux.Handle("POST /api/tests", requireAuth(runScope(http.HandlerFunc(deps.TestJobs.Submit))))
+		mux.Handle("GET /api/tests", requireAuth(readScope(http.HandlerFunc(deps.TestJobs.List))))
+		mux.Handle("GET /api/tests/{id}", requireAuth(readScope(http.HandlerFunc(deps.TestJobs.Get))))
+		mux.Handle("POST /api/tests/{id}/stop", requireAuth(runScope(http.HandlerFunc(deps.TestJobs.Stop))))
 	}
 
 	if deps.TestResults != nil {
-		mux.Handle("GET /api/tests/compare", requireAuth(http.HandlerFunc(deps.TestResults.Compare)))
-		mux.Handle("GET /api/tests/{id}/results", requireAuth(http.HandlerFunc(deps.TestResults.GetByJob)))
-		mux.Handle("GET /api/dashboard/summary", requireAuth(http.HandlerFunc(deps.TestResults.DashboardSummary)))
+		mux.Handle("GET /api/tests/compare", requireAuth(readScope(http.HandlerFunc(deps.TestResults.Compare))))
+		mux.Handle("GET /api/tests/{id}/results", requireAuth(readScope(http.HandlerFunc(deps.TestResults.GetByJob))))
+		mux.Handle("GET /api/dashboard/summary", requireAuth(readScope(http.HandlerFunc(deps.TestResults.DashboardSummary))))
 	}
 
 	return middleware.Chain(

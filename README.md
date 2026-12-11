@@ -97,3 +97,6 @@ Build the backend binaries:
 cd backend
 go build ./...
 ```
+# GitHub Actions CI
+
+See [GitHub Actions CI integration](docs/github-actions.md) for creating a scoped CI token, configuring GitHub Secrets, and using the sample workflow in `docs/examples/github-actions/pertaas.yml`.

@@ -84,3 +84,26 @@ func TestRequireAuth(t *testing.T) {
 		}
 	})
 }
+
+func TestRequireScopeAndUserSession(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	call := func(identity service.AuthIdentity, mw Middleware) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req = req.WithContext(WithAuthIdentity(req.Context(), identity))
+		rec := httptest.NewRecorder()
+		mw(next).ServeHTTP(rec, req)
+		return rec
+	}
+	if got := call(service.AuthIdentity{APIToken: true, Scopes: []string{"tests:read"}}, RequireScope("tests:run")); got.Code != http.StatusForbidden {
+		t.Fatalf("missing scope status=%d, want 403", got.Code)
+	}
+	if got := call(service.AuthIdentity{APIToken: true, Scopes: []string{"tests:read"}}, RequireScope("tests:read")); got.Code != http.StatusNoContent {
+		t.Fatalf("granted scope status=%d, want 204", got.Code)
+	}
+	if got := call(service.AuthIdentity{APIToken: true}, RequireUserSession()); got.Code != http.StatusForbidden {
+		t.Fatalf("API token management status=%d, want 403", got.Code)
+	}
+	if got := call(service.AuthIdentity{}, RequireUserSession()); got.Code != http.StatusNoContent {
+		t.Fatalf("user session status=%d, want 204", got.Code)
+	}
+}
