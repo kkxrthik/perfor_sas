@@ -1,12 +1,19 @@
-import { ArrowLeft, CheckCircle2, ShieldAlert } from "lucide-react";
+import { ArrowLeft, ArrowLeftRight, CheckCircle2, ShieldAlert } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api, ApiError } from "../api/client";
 import { ResultsCharts } from "../components/ResultsCharts";
 import { ErrorBanner, LoadingState } from "../components/StateFeedback";
 import { JobStatusBadge } from "../components/StatusBadge";
-import type { TestJob, TestResultResponse } from "../types/api";
+import type { TestJob, TestResultResponse, ThresholdConditionResult } from "../types/api";
 import { formatDateTime, formatMs, formatNumber, formatPercent } from "../utils/format";
+
+function formatConditionValue(val: number, unit: string): string {
+  if (unit === "ms") return formatMs(val);
+  if (unit === "%") return `${val.toFixed(2)}%`;
+  if (unit === "req/s") return `${formatNumber(val, 2)} req/s`;
+  return `${val} ${unit}`;
+}
 
 export function TestResultsPage() {
   const { id } = useParams<{ id: string }>();
@@ -35,6 +42,12 @@ export function TestResultsPage() {
     void loadReport();
   }, [loadReport]);
 
+  const evaluation = report?.threshold_evaluation ?? report?.results.threshold_evaluation;
+  const passedConditions: ThresholdConditionResult[] =
+    evaluation?.conditions.filter((c) => c.passed) ?? [];
+  const failedConditions: ThresholdConditionResult[] =
+    evaluation?.conditions.filter((c) => !c.passed) ?? [];
+
   return (
     <div className="page-stack">
       <div className="page-header">
@@ -44,7 +57,11 @@ export function TestResultsPage() {
             <span>Back to Execution Status</span>
           </Link>
           <h1>Performance Result Report</h1>
-          {job ? <p className="muted-text">{job.configuration.name} · {job.configuration.url}</p> : null}
+          {job ? (
+            <p className="muted-text">
+              {job.configuration.name} · {job.configuration.url}
+            </p>
+          ) : null}
         </div>
         {report ? (
           <div className="header-actions">
@@ -62,6 +79,10 @@ export function TestResultsPage() {
                 </>
               )}
             </span>
+            <Link to={`/tests/compare?candidate=${report.job_id}`} className="btn btn-secondary btn-sm">
+              <ArrowLeftRight size={14} aria-hidden="true" />
+              <span>Compare With Another Run</span>
+            </Link>
           </div>
         ) : null}
       </div>
@@ -119,9 +140,86 @@ export function TestResultsPage() {
               </div>
               <div className="kpi-value">{formatPercent(report.results.error_rate)}</div>
               <div className="kpi-sub">
-                {report.execution_succeeded ? "Execution completed" : "Execution incomplete"}
+                {report.execution_succeeded
+                  ? `Execution ${report.job_status}`
+                  : `Execution status: ${report.job_status}`}
               </div>
             </div>
+          </section>
+
+          <section className="card" aria-label="Performance threshold evaluation">
+            <div className="section-header">
+              <h2>Threshold Evaluation</h2>
+              <div className="header-actions">
+                <span className="pill">
+                  Execution: {report.job_status}
+                </span>
+                <span className={`badge ${report.thresholds_passed ? "badge-success" : "badge-danger"}`}>
+                  {evaluation?.configured
+                    ? `${evaluation.passed_count} passed · ${evaluation.failed_count} failed`
+                    : report.thresholds_passed
+                      ? "No Custom Thresholds Configured"
+                      : "k6 Built-in Threshold Failed"}
+                </span>
+              </div>
+            </div>
+
+            {evaluation?.configured && evaluation.conditions.length > 0 ? (
+              <div className="threshold-groups">
+                <div>
+                  <h3 style={{ marginBottom: "0.5rem", fontSize: "0.9rem" }}>
+                    Failed Conditions ({failedConditions.length})
+                  </h3>
+                  {failedConditions.length === 0 ? (
+                    <p className="muted-text">No failed threshold conditions.</p>
+                  ) : (
+                    <div className="threshold-list">
+                      {failedConditions.map((cond) => (
+                        <div key={cond.metric} className="threshold-item threshold-item-failed">
+                          <div>
+                            <div className="cell-title">{cond.label}</div>
+                            <div className="cell-mono">
+                              Actual {formatConditionValue(cond.actual, cond.unit)} (expected {cond.operator}{" "}
+                              {formatConditionValue(cond.threshold, cond.unit)})
+                            </div>
+                          </div>
+                          <span className="badge badge-danger">Failed</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <h3 style={{ marginBottom: "0.5rem", fontSize: "0.9rem" }}>
+                    Passed Conditions ({passedConditions.length})
+                  </h3>
+                  {passedConditions.length === 0 ? (
+                    <p className="muted-text">No passed threshold conditions.</p>
+                  ) : (
+                    <div className="threshold-list">
+                      {passedConditions.map((cond) => (
+                        <div key={cond.metric} className="threshold-item threshold-item-passed">
+                          <div>
+                            <div className="cell-title">{cond.label}</div>
+                            <div className="cell-mono">
+                              Actual {formatConditionValue(cond.actual, cond.unit)} ({cond.operator}{" "}
+                              {formatConditionValue(cond.threshold, cond.unit)})
+                            </div>
+                          </div>
+                          <span className="badge badge-success">Passed</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <p className="muted-text">
+                No custom SLA thresholds were configured on this run. Add p95/p99 latency, error rate,
+                or throughput targets in Test Configuration to evaluate pass/fail criteria automatically.
+              </p>
+            )}
           </section>
 
           <ResultsCharts results={report.results} />

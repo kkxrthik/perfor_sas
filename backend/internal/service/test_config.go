@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -125,6 +126,7 @@ func (s *TestConfigService) Create(ctx context.Context, userID string, input mod
 		Headers:          norm.redactedHeaders,
 		Auth:             norm.authPreview,
 		Body:             norm.body,
+		Thresholds:       norm.thresholds,
 		EncryptedSecrets: encryptedSecrets,
 	}
 
@@ -174,6 +176,7 @@ func (s *TestConfigService) GetPreview(ctx context.Context, userID, configID str
 		BodySizeBytes:    bodyBytes,
 		RequestSizeBytes: headerBytes + bodyBytes,
 		Body:             cfg.Body,
+		Thresholds:       cfg.Thresholds,
 		Limits:           s.Limits(),
 	}, nil
 }
@@ -209,6 +212,7 @@ func (s *TestConfigService) Update(ctx context.Context, userID, configID string,
 		Headers:          norm.redactedHeaders,
 		Auth:             norm.authPreview,
 		Body:             norm.body,
+		Thresholds:       norm.thresholds,
 		EncryptedSecrets: encryptedSecrets,
 	})
 	if err != nil {
@@ -298,6 +302,7 @@ type normalizedTestConfig struct {
 	redactedHeaders  map[string]string
 	authPreview      models.TestAuthPreview
 	body             string
+	thresholds       *models.PerformanceThresholds
 	bodySizeBytes    int
 	requestSizeBytes int
 	secrets          ProtectedSecrets
@@ -351,6 +356,11 @@ func (s *TestConfigService) validateAndNormalize(ctx context.Context, input mode
 		return normalizedTestConfig{}, err
 	}
 
+	cleanThresholds, err := normalizeAndValidateThresholds(input.Thresholds)
+	if err != nil {
+		return normalizedTestConfig{}, err
+	}
+
 	if input.Body != "" && !methodAllowsBody(method) {
 		return normalizedTestConfig{}, &ValidationError{Message: "request body is only allowed for POST, PUT, and PATCH methods"}
 	}
@@ -383,6 +393,7 @@ func (s *TestConfigService) validateAndNormalize(ctx context.Context, input mode
 		redactedHeaders:  redactedHeaders,
 		authPreview:      authPreview,
 		body:             input.Body,
+		thresholds:       cleanThresholds,
 		bodySizeBytes:    bodyBytes,
 		requestSizeBytes: totalRequestSize,
 		secrets: ProtectedSecrets{
@@ -426,8 +437,49 @@ func buildPreview(norm normalizedTestConfig, limits models.TestPlatformLimits) m
 		BodySizeBytes:    norm.bodySizeBytes,
 		RequestSizeBytes: norm.requestSizeBytes,
 		Body:             norm.body,
+		Thresholds:       norm.thresholds,
 		Limits:           limits,
 	}
+}
+
+func normalizeAndValidateThresholds(raw *models.PerformanceThresholds) (*models.PerformanceThresholds, error) {
+	if raw == nil || !raw.HasAny() {
+		return nil, nil
+	}
+
+	out := &models.PerformanceThresholds{}
+	if raw.P95LatencyMs != nil {
+		v := *raw.P95LatencyMs
+		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			return nil, &ValidationError{Message: "thresholds.p95_latency_ms must be a finite number greater than 0"}
+		}
+		out.P95LatencyMs = &v
+	}
+	if raw.P99LatencyMs != nil {
+		v := *raw.P99LatencyMs
+		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			return nil, &ValidationError{Message: "thresholds.p99_latency_ms must be a finite number greater than 0"}
+		}
+		out.P99LatencyMs = &v
+	}
+	if out.P95LatencyMs != nil && out.P99LatencyMs != nil && *out.P99LatencyMs < *out.P95LatencyMs {
+		return nil, &ValidationError{Message: "thresholds.p99_latency_ms must be greater than or equal to thresholds.p95_latency_ms"}
+	}
+	if raw.MaxErrorRate != nil {
+		v := *raw.MaxErrorRate
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
+			return nil, &ValidationError{Message: "thresholds.max_error_rate must be a percentage between 0 and 100"}
+		}
+		out.MaxErrorRate = &v
+	}
+	if raw.MinRequestsPerSecond != nil {
+		v := *raw.MinRequestsPerSecond
+		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			return nil, &ValidationError{Message: "thresholds.min_requests_per_second must be a finite number greater than 0"}
+		}
+		out.MinRequestsPerSecond = &v
+	}
+	return out, nil
 }
 
 func methodAllowsBody(method string) bool {

@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -16,7 +17,7 @@ const testResultColumns = `id, job_id, total_requests, successful_requests, fail
 	average_latency, min_latency, max_latency, median_latency,
 	p90_latency, p95_latency, p99_latency,
 	requests_per_second, error_rate, total_iterations,
-	actual_virtual_users, thresholds_passed,
+	actual_virtual_users, thresholds_passed, threshold_evaluation,
 	test_started_at, test_ended_at, created_at`
 
 // DashboardSummary aggregates test execution counts and average performance metrics for a user.
@@ -51,16 +52,25 @@ func NewPostgresTestResultRepository(db *sql.DB) *PostgresTestResultRepository {
 
 // CreateIfAbsent inserts a result for job_id once, returning (existing, false, nil) if already stored.
 func (r *PostgresTestResultRepository) CreateIfAbsent(ctx context.Context, result models.TestResult) (models.TestResult, bool, error) {
+	evalJSON := "{}"
+	if result.ThresholdEvaluation != nil {
+		encoded, err := json.Marshal(result.ThresholdEvaluation)
+		if err != nil {
+			return models.TestResult{}, false, fmt.Errorf("encode threshold_evaluation: %w", err)
+		}
+		evalJSON = string(encoded)
+	}
+
 	query := `
 		INSERT INTO test_results (
 			id, job_id, total_requests, successful_requests, failed_requests,
 			average_latency, min_latency, max_latency, median_latency,
 			p90_latency, p95_latency, p99_latency,
 			requests_per_second, error_rate, total_iterations,
-			actual_virtual_users, thresholds_passed,
+			actual_virtual_users, thresholds_passed, threshold_evaluation,
 			test_started_at, test_ended_at
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb, $19, $20)
 		ON CONFLICT (job_id) DO NOTHING
 		RETURNING ` + testResultColumns
 
@@ -84,6 +94,7 @@ func (r *PostgresTestResultRepository) CreateIfAbsent(ctx context.Context, resul
 		result.TotalIterations,
 		result.ActualVirtualUsers,
 		result.ThresholdsPassed,
+		evalJSON,
 		result.TestStartedAt.UTC(),
 		result.TestEndedAt.UTC(),
 	))
@@ -189,6 +200,7 @@ func (r *PostgresTestResultRepository) GetDashboardSummary(ctx context.Context, 
 
 func scanTestResultRow(row rowScanner) (models.TestResult, error) {
 	var res models.TestResult
+	var evalRaw []byte
 	err := row.Scan(
 		&res.ID,
 		&res.JobID,
@@ -207,12 +219,25 @@ func scanTestResultRow(row rowScanner) (models.TestResult, error) {
 		&res.TotalIterations,
 		&res.ActualVirtualUsers,
 		&res.ThresholdsPassed,
+		&evalRaw,
 		&res.TestStartedAt,
 		&res.TestEndedAt,
 		&res.CreatedAt,
 	)
 	if err != nil {
 		return models.TestResult{}, err
+	}
+	if len(evalRaw) > 0 && string(evalRaw) != "{}" {
+		var eval models.ThresholdEvaluation
+		if err := json.Unmarshal(evalRaw, &eval); err != nil {
+			return models.TestResult{}, fmt.Errorf("decode threshold_evaluation: %w", err)
+		}
+		if eval.Conditions == nil {
+			eval.Conditions = make([]models.ThresholdConditionResult, 0)
+		}
+		if eval.Configured || len(eval.Conditions) > 0 {
+			res.ThresholdEvaluation = &eval
+		}
 	}
 	return res, nil
 }

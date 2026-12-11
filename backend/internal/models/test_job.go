@@ -38,29 +38,31 @@ func CanTransition(from, to JobStatus) bool {
 
 // TestJobConfigSnapshot holds the redacted test configuration stored with a job.
 type TestJobConfigSnapshot struct {
-	Name            string            `json:"name"`
-	URL             string            `json:"url"`
-	Method          string            `json:"method"`
-	VirtualUsers    int               `json:"virtual_users"`
-	DurationSeconds int               `json:"duration_seconds"`
-	TimeoutSeconds  int               `json:"timeout_seconds"`
-	Headers         map[string]string `json:"headers"`
-	Auth            TestAuthPreview   `json:"auth"`
-	Body            string            `json:"body,omitempty"`
+	Name            string                 `json:"name"`
+	URL             string                 `json:"url"`
+	Method          string                 `json:"method"`
+	VirtualUsers    int                    `json:"virtual_users"`
+	DurationSeconds int                    `json:"duration_seconds"`
+	TimeoutSeconds  int                    `json:"timeout_seconds"`
+	Headers         map[string]string      `json:"headers"`
+	Auth            TestAuthPreview        `json:"auth"`
+	Body            string                 `json:"body,omitempty"`
+	Thresholds      *PerformanceThresholds `json:"thresholds,omitempty"`
 }
 
 // SubmitTestRequest accepts inline test configuration parameters and optional endpoint reference.
 type SubmitTestRequest struct {
-	EndpointID      string            `json:"endpoint_id,omitempty"`
-	Name            string            `json:"name,omitempty"`
-	URL             string            `json:"url"`
-	Method          string            `json:"method"`
-	VirtualUsers    int               `json:"virtual_users"`
-	DurationSeconds int               `json:"duration_seconds"`
-	TimeoutSeconds  int               `json:"timeout_seconds"`
-	Headers         map[string]string `json:"headers,omitempty"`
-	Auth            *TestAuthInput    `json:"auth,omitempty"`
-	Body            string            `json:"body,omitempty"`
+	EndpointID      string                 `json:"endpoint_id,omitempty"`
+	Name            string                 `json:"name,omitempty"`
+	URL             string                 `json:"url"`
+	Method          string                 `json:"method"`
+	VirtualUsers    int                    `json:"virtual_users"`
+	DurationSeconds int                    `json:"duration_seconds"`
+	TimeoutSeconds  int                    `json:"timeout_seconds"`
+	Headers         map[string]string      `json:"headers,omitempty"`
+	Auth            *TestAuthInput         `json:"auth,omitempty"`
+	Body            string                 `json:"body,omitempty"`
+	Thresholds      *PerformanceThresholds `json:"thresholds,omitempty"`
 }
 
 // TestJob represents a queued, running, or finished performance test execution job.

@@ -1,6 +1,6 @@
-import { Play, RefreshCw, Square } from "lucide-react";
+import { ArrowLeftRight, Play, RefreshCw, Square } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { api, ApiError } from "../api/client";
 import { EmptyState, ErrorBanner, LoadingState } from "../components/StateFeedback";
 import { JobStatusBadge, MethodBadge } from "../components/StatusBadge";
@@ -18,11 +18,13 @@ const STATUS_FILTERS: Array<"ALL" | JobStatus> = [
 ];
 
 export function TestHistoryPage() {
+  const navigate = useNavigate();
   const [jobs, setJobs] = useState<TestJob[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [statusFilter, setStatusFilter] = useState<"ALL" | JobStatus>("ALL");
   const [search, setSearch] = useState("");
+  const [selectedForCompare, setSelectedForCompare] = useState<string[]>([]);
 
   const loadJobs = useCallback(async () => {
     setLoading(true);
@@ -51,6 +53,18 @@ export function TestHistoryPage() {
     }
   };
 
+  const toggleCompareSelection = (id: string) => {
+    setSelectedForCompare((prev) => {
+      if (prev.includes(id)) {
+        return prev.filter((item) => item !== id);
+      }
+      if (prev.length >= 2) {
+        return [prev[1], id];
+      }
+      return [...prev, id];
+    });
+  };
+
   const filteredJobs = useMemo(() => {
     const q = search.trim().toLowerCase();
     return jobs.filter((job) => {
@@ -74,6 +88,25 @@ export function TestHistoryPage() {
           <p className="muted-text">Track queued, active, and completed k6 executions</p>
         </div>
         <div className="header-actions">
+          {selectedForCompare.length === 2 ? (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() =>
+                navigate(
+                  `/tests/compare?baseline=${encodeURIComponent(selectedForCompare[0])}&candidate=${encodeURIComponent(selectedForCompare[1])}`,
+                )
+              }
+            >
+              <ArrowLeftRight size={15} aria-hidden="true" />
+              <span>Compare Selected (2)</span>
+            </button>
+          ) : (
+            <Link to="/tests/compare" className="btn btn-secondary">
+              <ArrowLeftRight size={15} aria-hidden="true" />
+              <span>Compare Runs</span>
+            </Link>
+          )}
           <button type="button" className="btn btn-secondary" onClick={() => void loadJobs()} disabled={loading}>
             <RefreshCw size={15} aria-hidden="true" />
             <span>Refresh</span>
@@ -132,6 +165,7 @@ export function TestHistoryPage() {
             <table className="data-table">
               <thead>
                 <tr>
+                  <th>Compare</th>
                   <th>Name / Target</th>
                   <th>Method</th>
                   <th>Load</th>
@@ -144,6 +178,19 @@ export function TestHistoryPage() {
               <tbody>
                 {filteredJobs.map((job) => (
                   <tr key={job.id}>
+                    <td>
+                      {job.status === "COMPLETED" ? (
+                        <input
+                          type="checkbox"
+                          checked={selectedForCompare.includes(job.id)}
+                          onChange={() => toggleCompareSelection(job.id)}
+                          aria-label={`Select ${job.configuration.name} for comparison`}
+                          style={{ width: "auto" }}
+                        />
+                      ) : (
+                        <span className="muted-text">—</span>
+                      )}
+                    </td>
                     <td>
                       <div className="cell-title">{job.configuration.name}</div>
                       <div className="cell-mono">{job.configuration.url}</div>

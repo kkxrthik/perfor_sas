@@ -414,6 +414,10 @@ func (w *Worker) persistParsedMetrics(ctx context.Context, job models.TestJob, r
 		TestEndedAt:        endedAt,
 	}
 
+	eval := service.EvaluateThresholds(job.Configuration.Thresholds, result, result.ThresholdsPassed)
+	result.ThresholdsPassed = eval.Passed
+	result.ThresholdEvaluation = &eval
+
 	if _, inserted, err := w.resultRepo.CreateIfAbsent(ctx, result); err != nil {
 		w.logger.Printf("failed to persist parsed metrics for job id=%s: %v", job.ID, err)
 	} else if !inserted {

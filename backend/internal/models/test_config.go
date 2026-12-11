@@ -35,35 +35,54 @@ type TestAuthPreview struct {
 	SecretMasked string `json:"secret_masked,omitempty"`
 }
 
+// PerformanceThresholds defines developer-configured pass/fail SLA criteria for a test run.
+// MaxErrorRate is specified as a percentage between 0 and 100 (for example, 1 means 1%).
+type PerformanceThresholds struct {
+	P95LatencyMs         *float64 `json:"p95_latency_ms,omitempty"`
+	P99LatencyMs         *float64 `json:"p99_latency_ms,omitempty"`
+	MaxErrorRate         *float64 `json:"max_error_rate,omitempty"`
+	MinRequestsPerSecond *float64 `json:"min_requests_per_second,omitempty"`
+}
+
+// HasAny reports whether at least one threshold condition is set.
+func (t *PerformanceThresholds) HasAny() bool {
+	if t == nil {
+		return false
+	}
+	return t.P95LatencyMs != nil || t.P99LatencyMs != nil || t.MaxErrorRate != nil || t.MinRequestsPerSecond != nil
+}
+
 // TestConfigInput defines the payload accepted to preview, create, or update a test configuration.
 type TestConfigInput struct {
-	Name            string            `json:"name,omitempty"`
-	URL             string            `json:"url"`
-	Method          string            `json:"method"`
-	VirtualUsers    int               `json:"virtual_users"`
-	DurationSeconds int               `json:"duration_seconds"`
-	TimeoutSeconds  int               `json:"timeout_seconds"`
-	Headers         map[string]string `json:"headers,omitempty"`
-	Auth            *TestAuthInput    `json:"auth,omitempty"`
-	Body            string            `json:"body,omitempty"`
+	Name            string                 `json:"name,omitempty"`
+	URL             string                 `json:"url"`
+	Method          string                 `json:"method"`
+	VirtualUsers    int                    `json:"virtual_users"`
+	DurationSeconds int                    `json:"duration_seconds"`
+	TimeoutSeconds  int                    `json:"timeout_seconds"`
+	Headers         map[string]string      `json:"headers,omitempty"`
+	Auth            *TestAuthInput         `json:"auth,omitempty"`
+	Body            string                 `json:"body,omitempty"`
+	Thresholds      *PerformanceThresholds `json:"thresholds,omitempty"`
 }
 
 // TestConfiguration represents a validated, persisted test configuration with secrets redacted.
 type TestConfiguration struct {
-	ID               string            `json:"id"`
-	UserID           string            `json:"user_id"`
-	Name             string            `json:"name"`
-	URL              string            `json:"url"`
-	Method           string            `json:"method"`
-	VirtualUsers     int               `json:"virtual_users"`
-	DurationSeconds  int               `json:"duration_seconds"`
-	TimeoutSeconds   int               `json:"timeout_seconds"`
-	Headers          map[string]string `json:"headers"`
-	Auth             TestAuthPreview   `json:"auth"`
-	Body             string            `json:"body,omitempty"`
-	EncryptedSecrets string            `json:"-"`
-	CreatedAt        time.Time         `json:"created_at"`
-	UpdatedAt        time.Time         `json:"updated_at"`
+	ID               string                 `json:"id"`
+	UserID           string                 `json:"user_id"`
+	Name             string                 `json:"name"`
+	URL              string                 `json:"url"`
+	Method           string                 `json:"method"`
+	VirtualUsers     int                    `json:"virtual_users"`
+	DurationSeconds  int                    `json:"duration_seconds"`
+	TimeoutSeconds   int                    `json:"timeout_seconds"`
+	Headers          map[string]string      `json:"headers"`
+	Auth             TestAuthPreview        `json:"auth"`
+	Body             string                 `json:"body,omitempty"`
+	Thresholds       *PerformanceThresholds `json:"thresholds,omitempty"`
+	EncryptedSecrets string                 `json:"-"`
+	CreatedAt        time.Time              `json:"created_at"`
+	UpdatedAt        time.Time              `json:"updated_at"`
 }
 
 // TestPlatformLimits describes server-enforced ceiling limits exposed in previews.
@@ -76,18 +95,19 @@ type TestPlatformLimits struct {
 
 // TestConfigurationPreview represents a validated, redacted pre-submission summary.
 type TestConfigurationPreview struct {
-	Valid            bool               `json:"valid"`
-	Name             string             `json:"name"`
-	URL              string             `json:"url"`
-	Method           string             `json:"method"`
-	VirtualUsers     int                `json:"virtual_users"`
-	DurationSeconds  int                `json:"duration_seconds"`
-	TimeoutSeconds   int                `json:"timeout_seconds"`
-	Headers          map[string]string  `json:"headers"`
-	Auth             TestAuthPreview    `json:"auth"`
-	HasBody          bool               `json:"has_body"`
-	BodySizeBytes    int                `json:"body_size_bytes"`
-	RequestSizeBytes int                `json:"request_size_bytes"`
-	Body             string             `json:"body,omitempty"`
-	Limits           TestPlatformLimits `json:"platform_limits"`
+	Valid            bool                   `json:"valid"`
+	Name             string                 `json:"name"`
+	URL              string                 `json:"url"`
+	Method           string                 `json:"method"`
+	VirtualUsers     int                    `json:"virtual_users"`
+	DurationSeconds  int                    `json:"duration_seconds"`
+	TimeoutSeconds   int                    `json:"timeout_seconds"`
+	Headers          map[string]string      `json:"headers"`
+	Auth             TestAuthPreview        `json:"auth"`
+	HasBody          bool                   `json:"has_body"`
+	BodySizeBytes    int                    `json:"body_size_bytes"`
+	RequestSizeBytes int                    `json:"request_size_bytes"`
+	Body             string                 `json:"body,omitempty"`
+	Thresholds       *PerformanceThresholds `json:"thresholds,omitempty"`
+	Limits           TestPlatformLimits     `json:"platform_limits"`
 }

@@ -7,6 +7,7 @@ import type {
   Endpoint,
   HttpMethod,
   SubmitTestRequest,
+  TestComparisonResponse,
   TestConfigInput,
   TestConfiguration,
   TestConfigurationPreview,
@@ -252,5 +253,13 @@ export const api = {
 
   getTestResults(id: string): Promise<TestResultResponse> {
     return request<TestResultResponse>(`/api/tests/${encodeURIComponent(id)}/results`);
+  },
+
+  compareTests(baselineId: string, candidateId: string): Promise<TestComparisonResponse> {
+    const params = new URLSearchParams({
+      baseline: baselineId,
+      candidate: candidateId,
+    });
+    return request<TestComparisonResponse>(`/api/tests/compare?${params.toString()}`);
   },
 };

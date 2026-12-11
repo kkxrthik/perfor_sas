@@ -1,5 +1,6 @@
 import {
   Activity,
+  ArrowLeftRight,
   Box,
   Gauge,
   History,
@@ -19,7 +20,8 @@ const navItems = [
   { to: "/applications", label: "Applications", icon: Box, end: false },
   { to: "/endpoints", label: "API Endpoints", icon: Webhook, end: false },
   { to: "/test-configs/new", label: "Test Config", icon: Play, end: false },
-  { to: "/tests", label: "Test History", icon: History, end: false },
+  { to: "/tests", label: "Test History", icon: History, end: true },
+  { to: "/tests/compare", label: "Compare Runs", icon: ArrowLeftRight, end: false },
 ];
 
 export function AppShell({ children }: { children: ReactNode }) {

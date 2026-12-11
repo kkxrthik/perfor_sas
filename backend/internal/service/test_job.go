@@ -116,6 +116,7 @@ func (s *TestJobService) SubmitTest(ctx context.Context, userID string, req mode
 		Headers:         req.Headers,
 		Auth:            req.Auth,
 		Body:            req.Body,
+		Thresholds:      req.Thresholds,
 	})
 	if err != nil {
 		return models.TestJob{}, err
@@ -140,6 +141,7 @@ func (s *TestJobService) SubmitTest(ctx context.Context, userID string, req mode
 			Headers:         norm.redactedHeaders,
 			Auth:            norm.authPreview,
 			Body:            norm.body,
+			Thresholds:      norm.thresholds,
 		},
 		EncryptedSecrets: encryptedSecrets,
 		Status:           models.JobStatusQueued,

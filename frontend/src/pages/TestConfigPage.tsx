@@ -8,6 +8,7 @@ import type {
   AuthType,
   Endpoint,
   HttpMethod,
+  PerformanceThresholds,
   SubmitTestRequest,
   TestAuthInput,
   TestConfigInput,
@@ -44,6 +45,10 @@ export function TestConfigPage() {
   const [basicUsername, setBasicUsername] = useState("");
   const [basicPassword, setBasicPassword] = useState("");
   const [body, setBody] = useState("");
+  const [p95ThresholdMs, setP95ThresholdMs] = useState("");
+  const [p99ThresholdMs, setP99ThresholdMs] = useState("");
+  const [maxErrorRatePct, setMaxErrorRatePct] = useState("");
+  const [minRpsThreshold, setMinRpsThreshold] = useState("");
 
   const [preview, setPreview] = useState<TestConfigurationPreview | null>(null);
   const [savedConfigs, setSavedConfigs] = useState<TestConfiguration[]>([]);
@@ -155,6 +160,50 @@ export function TestConfigPage() {
       return null;
     }
 
+    const thresholds: PerformanceThresholds = {};
+    if (p95ThresholdMs.trim() !== "") {
+      const val = Number(p95ThresholdMs);
+      if (!Number.isFinite(val) || val <= 0) {
+        setFormError("Max P95 latency threshold must be greater than 0 ms.");
+        return null;
+      }
+      thresholds.p95_latency_ms = val;
+    }
+    if (p99ThresholdMs.trim() !== "") {
+      const val = Number(p99ThresholdMs);
+      if (!Number.isFinite(val) || val <= 0) {
+        setFormError("Max P99 latency threshold must be greater than 0 ms.");
+        return null;
+      }
+      thresholds.p99_latency_ms = val;
+    }
+    if (
+      thresholds.p95_latency_ms !== undefined &&
+      thresholds.p99_latency_ms !== undefined &&
+      thresholds.p99_latency_ms < thresholds.p95_latency_ms
+    ) {
+      setFormError("Max P99 latency threshold must be greater than or equal to Max P95 latency.");
+      return null;
+    }
+    if (maxErrorRatePct.trim() !== "") {
+      const val = Number(maxErrorRatePct);
+      if (!Number.isFinite(val) || val < 0 || val > 100) {
+        setFormError("Max error rate threshold must be between 0 and 100%.");
+        return null;
+      }
+      thresholds.max_error_rate = val;
+    }
+    if (minRpsThreshold.trim() !== "") {
+      const val = Number(minRpsThreshold);
+      if (!Number.isFinite(val) || val <= 0) {
+        setFormError("Minimum throughput (requests/sec) must be greater than 0.");
+        return null;
+      }
+      thresholds.min_requests_per_second = val;
+    }
+
+    const hasThresholds = Object.keys(thresholds).length > 0;
+
     return {
       ...(name.trim() ? { name: name.trim() } : {}),
       url: trimmedUrl,
@@ -165,6 +214,7 @@ export function TestConfigPage() {
       ...(Object.keys(headerMap).length > 0 ? { headers: headerMap } : {}),
       auth,
       ...(BODY_METHODS.has(method) && body ? { body } : {}),
+      ...(hasThresholds ? { thresholds } : {}),
     };
   };
 
@@ -229,6 +279,12 @@ export function TestConfigPage() {
     setDurationSeconds(cfg.duration_seconds);
     setTimeoutSeconds(cfg.timeout_seconds);
     setBody(cfg.body ?? "");
+    setP95ThresholdMs(cfg.thresholds?.p95_latency_ms !== undefined ? String(cfg.thresholds.p95_latency_ms) : "");
+    setP99ThresholdMs(cfg.thresholds?.p99_latency_ms !== undefined ? String(cfg.thresholds.p99_latency_ms) : "");
+    setMaxErrorRatePct(cfg.thresholds?.max_error_rate !== undefined ? String(cfg.thresholds.max_error_rate) : "");
+    setMinRpsThreshold(
+      cfg.thresholds?.min_requests_per_second !== undefined ? String(cfg.thresholds.min_requests_per_second) : "",
+    );
     setAuthType(cfg.auth.type);
     setHeaders(
       Object.entries(cfg.headers ?? {}).map(([k, v], i) => ({
@@ -477,6 +533,66 @@ export function TestConfigPage() {
             />
           </div>
 
+          <div className="subpanel">
+            <div>
+              <h3>Performance Thresholds (optional)</h3>
+              <p className="muted-text">
+                Leave blank to omit a condition. Threshold failures do not overwrite execution status.
+              </p>
+            </div>
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="tc-th-p95">Max P95 Latency (ms)</label>
+                <input
+                  id="tc-th-p95"
+                  type="number"
+                  min={1}
+                  step="any"
+                  placeholder="e.g. 500"
+                  value={p95ThresholdMs}
+                  onChange={(e) => setP95ThresholdMs(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="tc-th-p99">Max P99 Latency (ms)</label>
+                <input
+                  id="tc-th-p99"
+                  type="number"
+                  min={1}
+                  step="any"
+                  placeholder="e.g. 1000"
+                  value={p99ThresholdMs}
+                  onChange={(e) => setP99ThresholdMs(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="tc-th-err">Max Error Rate (%)</label>
+                <input
+                  id="tc-th-err"
+                  type="number"
+                  min={0}
+                  max={100}
+                  step="any"
+                  placeholder="e.g. 1"
+                  value={maxErrorRatePct}
+                  onChange={(e) => setMaxErrorRatePct(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="tc-th-rps">Min Throughput (req/s)</label>
+                <input
+                  id="tc-th-rps"
+                  type="number"
+                  min={0.1}
+                  step="any"
+                  placeholder="e.g. 50"
+                  value={minRpsThreshold}
+                  onChange={(e) => setMinRpsThreshold(e.target.value)}
+                />
+              </div>
+            </div>
+          </div>
+
           <div className="button-row">
             <button
               type="button"
@@ -538,6 +654,23 @@ export function TestConfigPage() {
               <span className="muted-text">Platform Limits</span>
               <div className="cell-mono">
                 Max {preview.platform_limits.max_virtual_users} VUs · {preview.platform_limits.max_test_duration_seconds}s · {preview.platform_limits.max_request_size_bytes} B
+              </div>
+            </div>
+            <div>
+              <span className="muted-text">Performance Thresholds</span>
+              <div className="cell-mono">
+                {preview.thresholds
+                  ? [
+                      preview.thresholds.p95_latency_ms !== undefined ? `P95 <= ${preview.thresholds.p95_latency_ms}ms` : null,
+                      preview.thresholds.p99_latency_ms !== undefined ? `P99 <= ${preview.thresholds.p99_latency_ms}ms` : null,
+                      preview.thresholds.max_error_rate !== undefined ? `Err <= ${preview.thresholds.max_error_rate}%` : null,
+                      preview.thresholds.min_requests_per_second !== undefined
+                        ? `RPS >= ${preview.thresholds.min_requests_per_second}`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ") || "None"
+                  : "None"}
               </div>
             </div>
           </div>

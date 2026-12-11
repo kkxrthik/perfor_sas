@@ -34,7 +34,7 @@ func NewPostgresTestConfigRepository(db *sql.DB) *PostgresTestConfigRepository {
 
 // Create stores a validated test configuration with encrypted secrets.
 func (r *PostgresTestConfigRepository) Create(ctx context.Context, cfg models.TestConfiguration) (models.TestConfiguration, error) {
-	headersJSON, authJSON, err := marshalConfigMetadata(cfg.Headers, cfg.Auth)
+	headersJSON, authJSON, thresholdsJSON, err := marshalConfigMetadata(cfg.Headers, cfg.Auth, cfg.Thresholds)
 	if err != nil {
 		return models.TestConfiguration{}, err
 	}
@@ -43,12 +43,12 @@ func (r *PostgresTestConfigRepository) Create(ctx context.Context, cfg models.Te
 		INSERT INTO test_configurations (
 			id, user_id, name, target_url, http_method,
 			virtual_users, duration_seconds, timeout_seconds,
-			headers_redacted, auth_type, auth_metadata, request_body, encrypted_secrets
+			headers_redacted, auth_type, auth_metadata, request_body, thresholds, encrypted_secrets
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11::jsonb, $12, $13)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11::jsonb, $12, $13::jsonb, $14)
 		RETURNING id, user_id, name, target_url, http_method,
 			virtual_users, duration_seconds, timeout_seconds,
-			headers_redacted, auth_metadata, request_body, encrypted_secrets, created_at, updated_at`
+			headers_redacted, auth_metadata, request_body, thresholds, encrypted_secrets, created_at, updated_at`
 
 	return scanTestConfigRow(r.db.QueryRowContext(
 		ctx,
@@ -65,6 +65,7 @@ func (r *PostgresTestConfigRepository) Create(ctx context.Context, cfg models.Te
 		cfg.Auth.Type,
 		authJSON,
 		cfg.Body,
+		thresholdsJSON,
 		cfg.EncryptedSecrets,
 	))
 }
@@ -74,7 +75,7 @@ func (r *PostgresTestConfigRepository) ListByUser(ctx context.Context, userID st
 	const query = `
 		SELECT id, user_id, name, target_url, http_method,
 			virtual_users, duration_seconds, timeout_seconds,
-			headers_redacted, auth_metadata, request_body, encrypted_secrets, created_at, updated_at
+			headers_redacted, auth_metadata, request_body, thresholds, encrypted_secrets, created_at, updated_at
 		FROM test_configurations
 		WHERE user_id = $1
 		ORDER BY created_at DESC`
@@ -104,7 +105,7 @@ func (r *PostgresTestConfigRepository) GetByID(ctx context.Context, id string) (
 	const query = `
 		SELECT id, user_id, name, target_url, http_method,
 			virtual_users, duration_seconds, timeout_seconds,
-			headers_redacted, auth_metadata, request_body, encrypted_secrets, created_at, updated_at
+			headers_redacted, auth_metadata, request_body, thresholds, encrypted_secrets, created_at, updated_at
 		FROM test_configurations
 		WHERE id = $1`
 
@@ -120,7 +121,7 @@ func (r *PostgresTestConfigRepository) GetByID(ctx context.Context, id string) (
 
 // Update updates a test configuration owned by user_id.
 func (r *PostgresTestConfigRepository) Update(ctx context.Context, cfg models.TestConfiguration) (models.TestConfiguration, error) {
-	headersJSON, authJSON, err := marshalConfigMetadata(cfg.Headers, cfg.Auth)
+	headersJSON, authJSON, thresholdsJSON, err := marshalConfigMetadata(cfg.Headers, cfg.Auth, cfg.Thresholds)
 	if err != nil {
 		return models.TestConfiguration{}, err
 	}
@@ -137,12 +138,13 @@ func (r *PostgresTestConfigRepository) Update(ctx context.Context, cfg models.Te
 			auth_type = $10,
 			auth_metadata = $11::jsonb,
 			request_body = $12,
-			encrypted_secrets = $13,
+			thresholds = $13::jsonb,
+			encrypted_secrets = $14,
 			updated_at = NOW()
 		WHERE id = $1 AND user_id = $2
 		RETURNING id, user_id, name, target_url, http_method,
 			virtual_users, duration_seconds, timeout_seconds,
-			headers_redacted, auth_metadata, request_body, encrypted_secrets, created_at, updated_at`
+			headers_redacted, auth_metadata, request_body, thresholds, encrypted_secrets, created_at, updated_at`
 
 	item, err := scanTestConfigRow(r.db.QueryRowContext(
 		ctx,
@@ -159,6 +161,7 @@ func (r *PostgresTestConfigRepository) Update(ctx context.Context, cfg models.Te
 		cfg.Auth.Type,
 		authJSON,
 		cfg.Body,
+		thresholdsJSON,
 		cfg.EncryptedSecrets,
 	))
 	if err != nil {
@@ -196,6 +199,7 @@ func scanTestConfigRow(row rowScanner) (models.TestConfiguration, error) {
 	var cfg models.TestConfiguration
 	var headersRaw []byte
 	var authRaw []byte
+	var thresholdsRaw []byte
 
 	err := row.Scan(
 		&cfg.ID,
@@ -209,6 +213,7 @@ func scanTestConfigRow(row rowScanner) (models.TestConfiguration, error) {
 		&headersRaw,
 		&authRaw,
 		&cfg.Body,
+		&thresholdsRaw,
 		&cfg.EncryptedSecrets,
 		&cfg.CreatedAt,
 		&cfg.UpdatedAt,
@@ -228,20 +233,37 @@ func scanTestConfigRow(row rowScanner) (models.TestConfiguration, error) {
 			return models.TestConfiguration{}, fmt.Errorf("decode auth_metadata: %w", err)
 		}
 	}
+	if len(thresholdsRaw) > 0 {
+		var th models.PerformanceThresholds
+		if err := json.Unmarshal(thresholdsRaw, &th); err != nil {
+			return models.TestConfiguration{}, fmt.Errorf("decode thresholds: %w", err)
+		}
+		if th.HasAny() {
+			cfg.Thresholds = &th
+		}
+	}
 	return cfg, nil
 }
 
-func marshalConfigMetadata(headers map[string]string, auth models.TestAuthPreview) (string, string, error) {
+func marshalConfigMetadata(headers map[string]string, auth models.TestAuthPreview, thresholds *models.PerformanceThresholds) (string, string, string, error) {
 	if headers == nil {
 		headers = map[string]string{}
 	}
 	headersBytes, err := json.Marshal(headers)
 	if err != nil {
-		return "", "", fmt.Errorf("encode headers_redacted: %w", err)
+		return "", "", "", fmt.Errorf("encode headers_redacted: %w", err)
 	}
 	authBytes, err := json.Marshal(auth)
 	if err != nil {
-		return "", "", fmt.Errorf("encode auth_metadata: %w", err)
+		return "", "", "", fmt.Errorf("encode auth_metadata: %w", err)
 	}
-	return string(headersBytes), string(authBytes), nil
+	thresholdsJSON := "{}"
+	if thresholds != nil && thresholds.HasAny() {
+		tb, err := json.Marshal(thresholds)
+		if err != nil {
+			return "", "", "", fmt.Errorf("encode thresholds: %w", err)
+		}
+		thresholdsJSON = string(tb)
+	}
+	return string(headersBytes), string(authBytes), thresholdsJSON, nil
 }

@@ -10,6 +10,7 @@ import { EndpointsPage } from "./pages/EndpointsPage";
 import { LoginPage } from "./pages/LoginPage";
 import { RegisterPage } from "./pages/RegisterPage";
 import { TestConfigPage } from "./pages/TestConfigPage";
+import { TestComparePage } from "./pages/TestComparePage";
 import { TestExecutionPage } from "./pages/TestExecutionPage";
 import { TestHistoryPage } from "./pages/TestHistoryPage";
 import { TestResultsPage } from "./pages/TestResultsPage";
@@ -119,6 +120,14 @@ export function AppRoutes() {
         element={
           <ProtectedRoute>
             <TestHistoryPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/tests/compare"
+        element={
+          <ProtectedRoute>
+            <TestComparePage />
           </ProtectedRoute>
         }
       />

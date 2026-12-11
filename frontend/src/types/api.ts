@@ -63,6 +63,34 @@ export interface TestAuthPreview {
   secret_masked?: string;
 }
 
+export interface PerformanceThresholds {
+  p95_latency_ms?: number;
+  p99_latency_ms?: number;
+  max_error_rate?: number;
+  min_requests_per_second?: number;
+}
+
+export interface ThresholdConditionResult {
+  metric: string;
+  label: string;
+  operator: string;
+  threshold: number;
+  actual: number;
+  unit: string;
+  passed: boolean;
+  delta: number;
+  message: string;
+}
+
+export interface ThresholdEvaluation {
+  configured: boolean;
+  passed: boolean;
+  passed_count: number;
+  failed_count: number;
+  conditions: ThresholdConditionResult[];
+  evaluated_at?: string;
+}
+
 export interface TestConfigInput {
   name?: string;
   url: string;
@@ -73,6 +101,7 @@ export interface TestConfigInput {
   headers?: Record<string, string>;
   auth?: TestAuthInput;
   body?: string;
+  thresholds?: PerformanceThresholds;
 }
 
 export interface TestConfiguration {
@@ -87,6 +116,7 @@ export interface TestConfiguration {
   headers: Record<string, string>;
   auth: TestAuthPreview;
   body?: string;
+  thresholds?: PerformanceThresholds;
   created_at: string;
   updated_at: string;
 }
@@ -112,6 +142,7 @@ export interface TestConfigurationPreview {
   body_size_bytes: number;
   request_size_bytes: number;
   body?: string;
+  thresholds?: PerformanceThresholds;
   platform_limits: TestPlatformLimits;
 }
 
@@ -125,6 +156,7 @@ export interface TestJobConfigSnapshot {
   headers: Record<string, string>;
   auth: TestAuthPreview;
   body?: string;
+  thresholds?: PerformanceThresholds;
 }
 
 export interface SubmitTestRequest extends TestConfigInput {
@@ -164,6 +196,7 @@ export interface TestResult {
   total_iterations: number;
   actual_virtual_users: number;
   thresholds_passed: boolean;
+  threshold_evaluation?: ThresholdEvaluation;
   test_started_at: string;
   test_ended_at: string;
   created_at: string;
@@ -174,7 +207,79 @@ export interface TestResultResponse {
   job_status: JobStatus;
   execution_succeeded: boolean;
   thresholds_passed: boolean;
+  threshold_evaluation?: ThresholdEvaluation;
   results: TestResult;
+}
+
+export interface MetricDelta {
+  metric: string;
+  label: string;
+  unit: string;
+  baseline: number;
+  candidate: number;
+  absolute_delta: number;
+  percent_change?: number;
+  direction: "improved" | "regressed" | "unchanged";
+}
+
+export interface RegressionFinding {
+  category: string;
+  metric: string;
+  classification: "improved" | "regressed" | "unchanged";
+  severity: string;
+  unit?: string;
+  baseline_value?: number;
+  candidate_value?: number;
+  absolute_delta?: number;
+  percent_change?: number;
+  summary: string;
+}
+
+export interface ComparedRunSummary {
+  job_id: string;
+  name: string;
+  url: string;
+  method: HttpMethod;
+  virtual_users: number;
+  duration_seconds: number;
+  job_status: JobStatus;
+  execution_succeeded: boolean;
+  thresholds_passed: boolean;
+  threshold_evaluation?: ThresholdEvaluation;
+  created_at: string;
+  started_at?: string;
+  completed_at?: string;
+  results: TestResult;
+}
+
+export interface TestComparisonResponse {
+  baseline: ComparedRunSummary;
+  candidate: ComparedRunSummary;
+  latency: {
+    average: MetricDelta;
+    median: MetricDelta;
+    p90: MetricDelta;
+    p95: MetricDelta;
+    p99: MetricDelta;
+    max: MetricDelta;
+  };
+  throughput: {
+    requests_per_second: MetricDelta;
+    total_requests_delta: number;
+  };
+  error_rate: {
+    error_rate_percent: MetricDelta;
+    failed_requests_delta: number;
+  };
+  assessment: {
+    overall_status: "possible_regression" | "mixed" | "improved" | "no_significant_change";
+    possible_regressions: number;
+    improvements: number;
+    load_profile_matched: boolean;
+    configuration_warnings: string[];
+    caveat: string;
+    findings: RegressionFinding[];
+  };
 }
 
 export interface DashboardSummary {

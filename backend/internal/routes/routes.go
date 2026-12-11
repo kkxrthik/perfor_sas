@@ -109,6 +109,7 @@ func NewRouterWithDeps(deps RouterDeps, cfg config.Config, logger *log.Logger) h
 	}
 
 	if deps.TestResults != nil {
+		mux.Handle("GET /api/tests/compare", requireAuth(http.HandlerFunc(deps.TestResults.Compare)))
 		mux.Handle("GET /api/tests/{id}/results", requireAuth(http.HandlerFunc(deps.TestResults.GetByJob)))
 		mux.Handle("GET /api/dashboard/summary", requireAuth(http.HandlerFunc(deps.TestResults.DashboardSummary)))
 	}
