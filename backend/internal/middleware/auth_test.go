@@ -97,6 +97,9 @@ func TestRequireScopeAndUserSession(t *testing.T) {
 	if got := call(service.AuthIdentity{APIToken: true, Scopes: []string{"tests:read"}}, RequireScope("tests:run")); got.Code != http.StatusForbidden {
 		t.Fatalf("missing scope status=%d, want 403", got.Code)
 	}
+	if got := call(service.AuthIdentity{APIToken: true}, RequireScope("tests:run")); got.Code != http.StatusForbidden {
+		t.Fatalf("empty API token scopes status=%d, want 403", got.Code)
+	}
 	if got := call(service.AuthIdentity{APIToken: true, Scopes: []string{"tests:read"}}, RequireScope("tests:read")); got.Code != http.StatusNoContent {
 		t.Fatalf("granted scope status=%d, want 204", got.Code)
 	}

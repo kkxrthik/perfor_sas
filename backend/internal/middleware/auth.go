@@ -63,7 +63,7 @@ func RequireScope(scope string) Middleware {
 				writeUnauthorized(w)
 				return
 			}
-			if len(identity.Scopes) > 0 {
+			if identity.APIToken {
 				for _, granted := range identity.Scopes {
 					if granted == scope {
 						next.ServeHTTP(w, r)
