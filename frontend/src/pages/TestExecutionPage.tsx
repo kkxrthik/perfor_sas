@@ -4,7 +4,7 @@ import { Link, useParams } from "react-router-dom";
 import { api, ApiError } from "../api/client";
 import { ErrorBanner, LoadingState } from "../components/StateFeedback";
 import { JobStatusBadge, MethodBadge } from "../components/StatusBadge";
-import type { TestJob } from "../types/api";
+import type { DistributedWorkerJob, TestJob } from "../types/api";
 import { formatDateTime } from "../utils/format";
 
 export function TestExecutionPage() {
@@ -14,6 +14,7 @@ export function TestExecutionPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [stopping, setStopping] = useState(false);
+  const [workers,setWorkers]=useState<DistributedWorkerJob[]>([]);
 
   const loadJob = useCallback(async (silent = false) => {
     if (!id) return;
@@ -21,6 +22,7 @@ export function TestExecutionPage() {
     try {
       const res = await api.getTest(id);
       setJob(res.job);
+      if(res.job.configuration.distributed){const workerRes=await api.getTestWorkers(id);setWorkers(workerRes.workers)}else{setWorkers([])}
       setError("");
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to load test job status.");
@@ -149,6 +151,8 @@ export function TestExecutionPage() {
               </div>
             </div>
           </section>
+
+          {job.configuration.distributed ? <section className="card"><h2>Distributed workers</h2><p>{job.configuration.distributed.worker_count} workers · allocation {job.configuration.distributed.allocations.join(" + ")} VUs · common planned start {formatDateTime(job.configuration.distributed.start_at)}</p><div className="table-wrap"><table className="data-table"><thead><tr><th>Worker</th><th>VUs</th><th>Status</th><th>Requests</th><th>Avg / P95 / P99</th></tr></thead><tbody>{workers.map(worker=><tr key={worker.id}><td>{worker.worker_index}</td><td>{worker.virtual_users}</td><td><JobStatusBadge status={worker.status}/></td><td>{worker.metrics?.total_requests.toLocaleString()??"—"}</td><td>{worker.metrics?`${worker.metrics.average_latency.toFixed(1)} / ${worker.metrics.p95_latency.toFixed(1)} / ${worker.metrics.p99_latency.toFixed(1)} ms`:"—"}</td></tr>)}</tbody></table></div></section>:null}
 
           <section className="card">
             <h2>k6 Execution Logs</h2>

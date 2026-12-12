@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"testing"
+	"time"
 )
 
 func TestParseMetricsFromSummaryJSON(t *testing.T) {
@@ -96,5 +97,43 @@ func TestParseMetricsFallbackToStdoutAndHandlesMalformed(t *testing.T) {
 	// Incomplete / empty output returns ErrMetricsUnavailable
 	if _, err := ParseMetrics([]byte("{bad"), "partial log without metrics", 1); !errors.Is(err, ErrMetricsUnavailable) {
 		t.Fatalf("expected ErrMetricsUnavailable for incomplete output, got %v", err)
+	}
+}
+
+func TestAggregateMetricsMergesHistogramsInsteadOfAveragingPercentiles(t *testing.T) {
+	workers := []ParsedMetrics{
+		{TotalRequests: 100, SuccessfulRequests: 100, AverageLatency: 10, MinLatency: 1, MaxLatency: 100, P95Latency: 90, LatencyHistogram: []LatencyHistogramBucket{{Milliseconds: 10, Count: 98}, {Milliseconds: 100, Count: 2}}},
+		{TotalRequests: 100, SuccessfulRequests: 100, AverageLatency: 20, MinLatency: 2, MaxLatency: 200, P95Latency: 190, LatencyHistogram: []LatencyHistogramBucket{{Milliseconds: 20, Count: 98}, {Milliseconds: 200, Count: 2}}},
+	}
+	got, err := AggregateMetrics(workers, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TotalRequests != 200 || got.SuccessfulRequests != 200 || got.RequestsPerSecond != 20 || got.ActualVirtualUsers != 0 {
+		t.Fatalf("unexpected merged counters: %+v", got)
+	}
+	if got.P95Latency != 20 || got.P99Latency != 100 {
+		t.Fatalf("merged p95/p99 = %.0f/%.0f, want 20/100 (not worker percentile average)", got.P95Latency, got.P99Latency)
+	}
+	if got.MinLatency != 1 || got.MaxLatency != 200 || got.AverageLatency != 15 {
+		t.Fatalf("unexpected merged latency statistics: %+v", got)
+	}
+}
+
+func TestAggregateMetricsRequiresHistogram(t *testing.T) {
+	_, err := AggregateMetrics([]ParsedMetrics{{TotalRequests: 1}}, time.Second)
+	if err == nil {
+		t.Fatal("expected aggregation to reject summaries without histograms")
+	}
+}
+
+func TestParseMetricsAcceptsK6HandleSummaryValuesShape(t *testing.T) {
+	summary := []byte(`{"metrics":{"http_reqs":{"type":"counter","values":{"count":2,"rate":1}},"http_req_failed":{"type":"rate","values":{"passes":1,"fails":1,"value":0.5}},"http_req_duration":{"type":"trend","values":{"avg":15,"min":10,"max":20}},"iterations":{"type":"counter","values":{"count":2}},"vus_max":{"type":"gauge","values":{"max":3}}},"latency_histogram":[[10,1],[20,1]]}`)
+	got, err := ParseMetrics(nil, "k6 startup banner\n"+string(summary)+"\nk6 completed\n", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TotalRequests != 2 || got.SuccessfulRequests != 1 || got.FailedRequests != 1 || got.ActualVirtualUsers != 3 || got.MedianLatency != 10 || got.P99Latency != 20 {
+		t.Fatalf("parsed handleSummary summary incorrectly: %+v", got)
 	}
 }

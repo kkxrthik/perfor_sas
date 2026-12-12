@@ -154,6 +154,7 @@ docker compose up -d
   2. `PerTaaS - Test Job Execution`
   3. `PerTaaS - Worker Resource Usage`
   4. `PerTaaS - Platform Performance`
+  5. `PerTaaS - Distributed Load Generation` (parent activity, worker pod count/startup/execution/failures/completion, and cAdvisor worker memory)
 
 ## Planned Components
 

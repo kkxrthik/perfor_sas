@@ -43,6 +43,12 @@ type Collector struct {
 	workerCPUSecondsTotal *prometheus.CounterVec
 	workerPeakMemoryBytes *prometheus.HistogramVec
 	scheduleRuns          *prometheus.CounterVec
+	distributedActive     prometheus.Gauge
+	distributedPods       prometheus.Gauge
+	distributedStartup    prometheus.Histogram
+	distributedExecution  prometheus.Histogram
+	distributedFailures   prometheus.Counter
+	distributedFinished   *prometheus.CounterVec
 
 	queueReaderMu sync.RWMutex
 	queueReader   JobQueueCountReader
@@ -161,9 +167,15 @@ func NewCollector(queueReader JobQueueCountReader) *Collector {
 			},
 			[]string{"execution_mode"},
 		),
-		scheduleRuns:    prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "pertaas", Name: "scheduled_test_attempts_total", Help: "Scheduled test attempts submitted to the existing job queue, by result."}, []string{"result"}),
-		queueReader:     queueReader,
-		activeWorkerRes: make(map[string]map[string]workerResourceSample),
+		scheduleRuns:         prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "pertaas", Name: "scheduled_test_attempts_total", Help: "Scheduled test attempts submitted to the existing job queue, by result."}, []string{"result"}),
+		distributedActive:    prometheus.NewGauge(prometheus.GaugeOpts{Namespace: "pertaas", Name: "distributed_active_tests", Help: "Current number of active distributed parent tests."}),
+		distributedPods:      prometheus.NewGauge(prometheus.GaugeOpts{Namespace: "pertaas", Name: "distributed_worker_pods", Help: "Current ready worker pods in distributed tests on this backend."}),
+		distributedStartup:   prometheus.NewHistogram(prometheus.HistogramOpts{Namespace: "pertaas", Name: "distributed_worker_startup_seconds", Help: "Worker creation to readiness duration.", Buckets: prometheus.DefBuckets}),
+		distributedExecution: prometheus.NewHistogram(prometheus.HistogramOpts{Namespace: "pertaas", Name: "distributed_worker_execution_seconds", Help: "Individual distributed k6 worker execution duration.", Buckets: prometheus.DefBuckets}),
+		distributedFailures:  prometheus.NewCounter(prometheus.CounterOpts{Namespace: "pertaas", Name: "distributed_worker_failures_total", Help: "Distributed k6 workers that failed, timed out, or were cancelled."}),
+		distributedFinished:  prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "pertaas", Name: "distributed_tests_completed_total", Help: "Distributed parent tests completed by terminal status."}, []string{"status"}),
+		queueReader:          queueReader,
+		activeWorkerRes:      make(map[string]map[string]workerResourceSample),
 	}
 
 	reg.MustRegister(
@@ -182,6 +194,12 @@ func NewCollector(queueReader JobQueueCountReader) *Collector {
 		c.workerCPUSecondsTotal,
 		c.workerPeakMemoryBytes,
 		c.scheduleRuns,
+		c.distributedActive,
+		c.distributedPods,
+		c.distributedStartup,
+		c.distributedExecution,
+		c.distributedFailures,
+		c.distributedFinished,
 		&queueStatsCollector{parent: c},
 	)
 
@@ -205,6 +223,36 @@ func NewCollector(queueReader JobQueueCountReader) *Collector {
 		EnableOpenMetrics: true,
 	})
 	return c
+}
+
+// RecordDistributedWorkerReady records worker startup and current pod count without identifiers.
+func (c *Collector) RecordDistributedWorkerReady(startup time.Duration) {
+	c.distributedPods.Inc()
+	c.distributedStartup.Observe(startup.Seconds())
+}
+
+func (c *Collector) RecordDistributedWorkerFinished(wasReady bool, execution time.Duration, failed bool) {
+	if wasReady {
+		c.distributedPods.Dec()
+	}
+	if execution >= 0 {
+		c.distributedExecution.Observe(execution.Seconds())
+	}
+	if failed {
+		c.distributedFailures.Inc()
+	}
+}
+
+func (c *Collector) RecordDistributedTestStarted() { c.distributedActive.Inc() }
+
+func (c *Collector) RecordDistributedTestFinished(status string) {
+	c.distributedActive.Dec()
+	switch status {
+	case "COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT":
+	default:
+		status = "FAILED"
+	}
+	c.distributedFinished.WithLabelValues(status).Inc()
 }
 
 // RecordScheduledTestAttempt records safe, low-cardinality scheduler outcomes.

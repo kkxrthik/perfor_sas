@@ -37,6 +37,7 @@ export function TestConfigPage() {
   const [url, setUrl] = useState(prefillEndpoint?.endpoint_url ?? "");
   const [method, setMethod] = useState<HttpMethod>(prefillEndpoint?.http_method ?? "GET");
   const [virtualUsers, setVirtualUsers] = useState(10);
+  const [workerCount, setWorkerCount] = useState(1);
   const [durationSeconds, setDurationSeconds] = useState(30);
   const [timeoutSeconds, setTimeoutSeconds] = useState(10);
   const [headers, setHeaders] = useState<HeaderRow[]>([]);
@@ -271,6 +272,7 @@ export function TestConfigPage() {
 
     const submitPayload: SubmitTestRequest = {
       ...payload,
+      ...(workerCount > 1 ? { worker_count: workerCount } : {}),
       ...(endpointId ? { endpoint_id: endpointId } : {}),
     };
 
@@ -392,6 +394,11 @@ export function TestConfigPage() {
                 value={virtualUsers}
                 onChange={(e) => setVirtualUsers(Number(e.target.value))}
               />
+            </div>
+            <div className="field">
+              <label htmlFor="tc-workers">Kubernetes Workers</label>
+              <input id="tc-workers" type="number" min={1} max={8} value={workerCount} onChange={(e)=>setWorkerCount(Math.max(1,Math.min(8,Number(e.target.value)||1)))}/>
+              <small>One worker is the default. Multiple workers split total VUs evenly (maximum 8), require Kubernetes mode, and still obey the total VU platform limit.</small>
             </div>
             <div className="field">
               <label htmlFor="tc-duration">Duration (seconds)</label>

@@ -58,6 +58,10 @@ func TestCollectorScrapeOutputAndWorkerMetrics(t *testing.T) {
 	c.ClearWorkerResources("docker", "job-1")
 	c.ObserveWorkerResourceUsage("docker", 1.75, 64*1024*1024)
 	c.RecordWorkerFinished("docker", "FAILED", "execution_error", 3*time.Second)
+	c.RecordDistributedTestStarted()
+	c.RecordDistributedWorkerReady(2 * time.Second)
+	c.RecordDistributedWorkerFinished(true, 5*time.Second, true)
+	c.RecordDistributedTestFinished("COMPLETED")
 
 	body = scrapeBody(t, c)
 	for _, want := range []string{
@@ -67,6 +71,12 @@ func TestCollectorScrapeOutputAndWorkerMetrics(t *testing.T) {
 		`pertaas_worker_failures_total{execution_mode="docker",reason="execution_error"} 1`,
 		`pertaas_test_jobs_finished_total{execution_mode="docker",status="FAILED"} 1`,
 		`pertaas_job_execution_duration_seconds_count{execution_mode="docker",status="FAILED"} 1`,
+		`pertaas_distributed_active_tests 0`,
+		`pertaas_distributed_worker_pods 0`,
+		`pertaas_distributed_worker_startup_seconds_count 1`,
+		`pertaas_distributed_worker_execution_seconds_count 1`,
+		`pertaas_distributed_worker_failures_total 1`,
+		`pertaas_distributed_tests_completed_total{status="COMPLETED"} 1`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("expected %q in scrape output after completion:\n%s", want, body)

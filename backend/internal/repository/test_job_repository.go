@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/kkxrthik/perfor_sas/backend/internal/models"
 )
 
@@ -32,6 +34,15 @@ const (
 type K8sMetadataStore interface {
 	UpdateK8sMetadata(ctx context.Context, jobID, namespace, k8sJobName, k8sPodName string) error
 	ListActiveK8sJobs(ctx context.Context) ([]models.TestJob, error)
+}
+
+// DistributedWorkerStore persists parent-child Kubernetes execution state.
+type DistributedWorkerStore interface {
+	ListDistributedWorkers(ctx context.Context, parentJobID string) ([]models.DistributedWorkerJob, error)
+	SaveDistributedWorkerResult(ctx context.Context, worker models.DistributedWorkerJob) error
+	UpdateDistributedWorkerK8sMetadata(ctx context.Context, workerID, namespace, jobName, podName string) error
+	ListActiveDistributedParents(ctx context.Context) ([]models.TestJob, error)
+	SetDistributedStartAt(ctx context.Context, parentJobID string, startAt time.Time) error
 }
 
 // TestJobRepository defines persistent queue and lifecycle operations for test jobs.
@@ -67,7 +78,6 @@ func (r *PostgresTestJobRepository) Enqueue(ctx context.Context, job models.Test
 	if err != nil {
 		return models.TestJob{}, fmt.Errorf("encode job configuration: %w", err)
 	}
-
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return models.TestJob{}, fmt.Errorf("begin enqueue tx: %w", err)
@@ -118,6 +128,19 @@ func (r *PostgresTestJobRepository) Enqueue(ctx context.Context, job models.Test
 			return existing, nil
 		}
 		return models.TestJob{}, fmt.Errorf("insert test job: %w", err)
+	}
+	if job.Configuration.Distributed != nil {
+		if len(job.Configuration.Distributed.Allocations) != job.Configuration.Distributed.WorkerCount {
+			return models.TestJob{}, fmt.Errorf("distributed allocation count does not match worker count")
+		}
+		for idx, vus := range job.Configuration.Distributed.Allocations {
+			if vus < 1 {
+				return models.TestJob{}, fmt.Errorf("invalid distributed worker allocation")
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT INTO distributed_test_workers(id,parent_job_id,worker_index,virtual_users,status) VALUES($1,$2,$3,$4,'QUEUED')`, uuid.NewString(), job.ID, idx+1, vus); err != nil {
+				return models.TestJob{}, fmt.Errorf("create distributed worker allocation: %w", err)
+			}
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -487,4 +510,87 @@ func scanTestJobRow(row rowScanner) (models.TestJob, error) {
 		job.Configuration.Headers = map[string]string{}
 	}
 	return job, nil
+}
+
+func (r *PostgresTestJobRepository) ListDistributedWorkers(ctx context.Context, parentID string) ([]models.DistributedWorkerJob, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT id,parent_job_id,worker_index,virtual_users,status,k8s_namespace,k8s_job_name,k8s_pod_name,stdout,stderr,metrics,exit_code,started_at,completed_at FROM distributed_test_workers WHERE parent_job_id=$1 ORDER BY worker_index`, parentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.DistributedWorkerJob{}
+	for rows.Next() {
+		w, e := scanDistributedWorker(rows)
+		if e != nil {
+			return nil, e
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+func scanDistributedWorker(row rowScanner) (models.DistributedWorkerJob, error) {
+	var w models.DistributedWorkerJob
+	var status string
+	var code sql.NullInt64
+	var started, completed sql.NullTime
+	var metrics []byte
+	err := row.Scan(&w.ID, &w.ParentJobID, &w.WorkerIndex, &w.VirtualUsers, &status, &w.Namespace, &w.K8sJobName, &w.PodName, &w.Stdout, &w.Stderr, &metrics, &code, &started, &completed)
+	if err != nil {
+		return w, err
+	}
+	w.Status = models.JobStatus(status)
+	if len(metrics) > 0 {
+		var value models.DistributedWorkerMetrics
+		if err := json.Unmarshal(metrics, &value); err == nil {
+			w.Metrics = &value
+		}
+	}
+	if code.Valid {
+		v := int(code.Int64)
+		w.ExitCode = &v
+	}
+	if started.Valid {
+		w.StartedAt = &started.Time
+	}
+	if completed.Valid {
+		w.CompletedAt = &completed.Time
+	}
+	return w, nil
+}
+func (r *PostgresTestJobRepository) UpdateDistributedWorkerK8sMetadata(ctx context.Context, id, ns, jobName, podName string) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE distributed_test_workers SET k8s_namespace=CASE WHEN $2<>'' THEN $2 ELSE k8s_namespace END,k8s_job_name=CASE WHEN $3<>'' THEN $3 ELSE k8s_job_name END,k8s_pod_name=CASE WHEN $4<>'' THEN $4 ELSE k8s_pod_name END,status=CASE WHEN status='QUEUED' THEN 'RUNNING' ELSE status END,started_at=COALESCE(started_at,NOW()) WHERE id=$1`, id, ns, jobName, podName)
+	return err
+}
+func (r *PostgresTestJobRepository) SaveDistributedWorkerResult(ctx context.Context, w models.DistributedWorkerJob) error {
+	var metrics any
+	if w.Metrics != nil {
+		encoded, err := json.Marshal(w.Metrics)
+		if err != nil {
+			return err
+		}
+		metrics = string(encoded)
+	}
+	_, err := r.db.ExecContext(ctx, `UPDATE distributed_test_workers SET status=$2,stdout=$3,stderr=$4,metrics=$5::jsonb,exit_code=$6,started_at=COALESCE(started_at,$7,NOW()),completed_at=COALESCE($8,NOW()) WHERE id=$1`, w.ID, string(w.Status), w.Stdout, w.Stderr, metrics, w.ExitCode, w.StartedAt, w.CompletedAt)
+	return err
+}
+func (r *PostgresTestJobRepository) ListActiveDistributedParents(ctx context.Context) ([]models.TestJob, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT `+testJobColumns+` FROM test_jobs WHERE status='RUNNING' AND configuration ? 'distributed' ORDER BY started_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.TestJob{}
+	for rows.Next() {
+		j, e := scanTestJobRow(rows)
+		if e != nil {
+			return nil, e
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+func (r *PostgresTestJobRepository) SetDistributedStartAt(ctx context.Context, parentID string, startAt time.Time) error {
+	raw, _ := json.Marshal(startAt.UTC())
+	_, err := r.db.ExecContext(ctx, `UPDATE test_jobs SET configuration=jsonb_set(configuration,'{distributed,start_at}',$2::jsonb,true) WHERE id=$1 AND configuration ? 'distributed'`, parentID, string(raw))
+	return err
 }

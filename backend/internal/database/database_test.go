@@ -73,8 +73,8 @@ func TestLoadMigrationsFromEmbeddedFS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations(migrations.Files) failed: %v", err)
 	}
-	if len(migs) != 12 {
-		t.Fatalf("len(migs) = %d, want 12", len(migs))
+	if len(migs) != 13 {
+		t.Fatalf("len(migs) = %d, want 13", len(migs))
 	}
 	if migs[0].Version != 1 || migs[0].Name != "init" {
 		t.Errorf("unexpected first migration metadata: %+v", migs[0])
@@ -112,6 +112,9 @@ func TestLoadMigrationsFromEmbeddedFS(t *testing.T) {
 	if migs[11].Version != 12 || migs[11].Name != "create_test_templates" {
 		t.Errorf("unexpected twelfth migration metadata: %+v", migs[11])
 	}
+	if migs[12].Version != 13 || migs[12].Name != "create_distributed_test_workers" {
+		t.Errorf("unexpected thirteenth migration metadata: %+v", migs[12])
+	}
 	for _, mig := range migs {
 		if strings.TrimSpace(mig.UpSQL) == "" || strings.TrimSpace(mig.DownSQL) == "" {
 			t.Errorf("expected non-empty up and down SQL in migration %06d_%s", mig.Version, mig.Name)
@@ -132,6 +135,19 @@ func TestTemplateMigrationSeedsSafeBuiltIns(t *testing.T) {
 	}
 	if strings.Contains(content, "https://") || strings.Contains(content, "Bearer ") {
 		t.Fatal("built-in templates must not contain target URLs or credentials")
+	}
+}
+
+func TestDistributedWorkerMigrationEnforcesParentAndUniqueAllocation(t *testing.T) {
+	sql, err := migrations.Files.ReadFile("000013_create_distributed_test_workers.up.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(sql)
+	for _, required := range []string{"REFERENCES test_jobs(id) ON DELETE CASCADE", "UNIQUE(parent_job_id,worker_index)", "idx_distributed_workers_k8s_job", "CHECK (virtual_users > 0)"} {
+		if !strings.Contains(content, required) {
+			t.Errorf("distributed worker migration missing %q", required)
+		}
 	}
 }
 

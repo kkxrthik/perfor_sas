@@ -36,10 +36,26 @@ const (
 
 // K8sRunner executes performance tests as isolated ephemeral Kubernetes Jobs inside a dedicated namespace.
 type K8sRunner struct {
-	cfg     config.K8sConfig
-	k6Cfg   config.K6Config
-	client  kubernetes.Interface
-	tracker repository.K8sMetadataStore
+	cfg                config.K8sConfig
+	k6Cfg              config.K6Config
+	client             kubernetes.Interface
+	tracker            repository.K8sMetadataStore
+	distributedStore   repository.DistributedWorkerStore
+	distributedMetrics interface {
+		RecordDistributedTestStarted()
+		RecordDistributedTestFinished(string)
+		RecordDistributedWorkerReady(time.Duration)
+		RecordDistributedWorkerFinished(bool, time.Duration, bool)
+	}
+}
+
+func (r *K8sRunner) SetDistributedMetrics(metrics interface {
+	RecordDistributedTestStarted()
+	RecordDistributedTestFinished(string)
+	RecordDistributedWorkerReady(time.Duration)
+	RecordDistributedWorkerFinished(bool, time.Duration, bool)
+}) {
+	r.distributedMetrics = metrics
 }
 
 // NewK8sClientset builds a Kubernetes clientset from in-cluster config or kubeconfig env settings.
@@ -144,12 +160,19 @@ func NewK8sRunner(k8sCfg config.K8sConfig, k6Cfg config.K6Config, client kuberne
 	if k6Cfg.ExecutionGracePeriod <= 0 {
 		k6Cfg.ExecutionGracePeriod = 15 * time.Second
 	}
+	distributedStore, _ := tracker.(repository.DistributedWorkerStore)
 	return &K8sRunner{
-		cfg:     k8sCfg,
-		k6Cfg:   k6Cfg,
-		client:  client,
-		tracker: tracker,
+		cfg:              k8sCfg,
+		k6Cfg:            k6Cfg,
+		client:           client,
+		tracker:          tracker,
+		distributedStore: distributedStore,
 	}
+}
+
+// SetDistributedWorkerStore attaches durable child state for distributed Kubernetes runs.
+func (r *K8sRunner) SetDistributedWorkerStore(store repository.DistributedWorkerStore) {
+	r.distributedStore = store
 }
 
 // EnsureNamespace verifies or creates the dedicated worker namespace with restricted Pod Security labels.
@@ -240,14 +263,348 @@ func (r *K8sRunner) Run(ctx context.Context, spec ExecutionSpec) RunResult {
 	}
 
 	r.attachSecretOwnerRef(ns, secretName, createdJob)
-	r.recordK8sMetadata(spec.JobID, ns, jobName, "")
+	r.recordExecutionMetadata(spec, ns, jobName, "")
 
-	totalDeadline := time.Duration(spec.DurationSeconds+spec.TimeoutSeconds)*time.Second + r.k6Cfg.ExecutionGracePeriod + 30*time.Second
+	startDelay := time.Until(spec.StartAt)
+	if spec.StartAt.IsZero() || startDelay < 0 {
+		startDelay = 0
+	}
+	totalDeadline := time.Duration(spec.DurationSeconds+spec.TimeoutSeconds)*time.Second + startDelay + r.k6Cfg.ExecutionGracePeriod + 30*time.Second
 	runCtx, cancelRun := context.WithTimeout(ctx, totalDeadline)
 	defer cancelRun()
 
 	return r.waitAndCollect(runCtx, ctx, ns, jobName, spec, started)
 }
+
+// RunDistributed launches independent Kubernetes Jobs with a shared future start instant.
+// Every worker must report a Ready pod before that instant; one failed worker cancels its siblings.
+func (r *K8sRunner) RunDistributed(ctx context.Context, parent ExecutionSpec, workers []models.DistributedWorkerJob) (result RunResult) {
+	started := time.Now().UTC()
+	if r.distributedMetrics != nil {
+		r.distributedMetrics.RecordDistributedTestStarted()
+	}
+	defer func() {
+		if r.distributedMetrics != nil {
+			status := "COMPLETED"
+			if result.Cancelled {
+				status = "CANCELLED"
+			} else if result.TimedOut {
+				status = "TIMED_OUT"
+			} else if result.Err != nil || result.ThresholdsFailed {
+				status = "FAILED"
+			}
+			r.distributedMetrics.RecordDistributedTestFinished(status)
+		}
+	}()
+	if r.client == nil {
+		return RunResult{ExitCode: -1, StartedAt: started, EndedAt: time.Now().UTC(), Err: errors.New("kubernetes client is not initialized")}
+	}
+	if r.distributedStore == nil {
+		return RunResult{ExitCode: -1, StartedAt: started, EndedAt: time.Now().UTC(), Err: errors.New("distributed worker persistence is unavailable")}
+	}
+	if len(workers) < 2 || len(workers) > models.MaxDistributedWorkers {
+		return RunResult{ExitCode: -1, StartedAt: started, EndedAt: time.Now().UTC(), Err: errors.New("invalid distributed worker count")}
+	}
+	total := 0
+	for _, w := range workers {
+		if w.VirtualUsers < 1 {
+			return RunResult{ExitCode: -1, StartedAt: started, EndedAt: time.Now().UTC(), Err: errors.New("invalid worker virtual-user allocation")}
+		}
+		total += w.VirtualUsers
+	}
+	if total != parent.VirtualUsers {
+		return RunResult{ExitCode: -1, StartedAt: started, EndedAt: time.Now().UTC(), Err: errors.New("distributed allocations do not equal requested virtual users")}
+	}
+	startAt := time.Now().UTC().Add(45 * time.Second)
+	if !parent.StartAt.IsZero() {
+		startAt = parent.StartAt.UTC()
+	} else if err := r.distributedStore.SetDistributedStartAt(ctx, parent.JobID, startAt); err != nil {
+		return RunResult{ExitCode: -1, StartedAt: started, EndedAt: time.Now().UTC(), Err: fmt.Errorf("persist coordinated worker start: %w", err)}
+	}
+	groupCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan workerRunResult, len(workers))
+	readyAt := make(map[string]time.Time, len(workers))
+	for _, child := range workers {
+		child := child
+		go func() {
+			spec := parent
+			spec.JobID = child.ID
+			spec.DistributedWorkerID = child.ID
+			spec.VirtualUsers = child.VirtualUsers
+			spec.StartAt = startAt
+			_ = r.distributedStore.UpdateDistributedWorkerK8sMetadata(context.Background(), child.ID, "", "", "")
+			res := r.Run(groupCtx, spec)
+			results <- workerRunResult{worker: child, result: res}
+		}()
+	}
+	remaining := len(workers)
+	completed := map[string]workerRunResult{}
+	failed := false
+	timedOut := false
+	process := func(item workerRunResult) {
+		completed[item.worker.ID] = item
+		worker := item.worker
+		worker.Stdout = item.result.Stdout
+		worker.Stderr = item.result.Stderr
+		code := item.result.ExitCode
+		worker.ExitCode = &code
+		worker.StartedAt = &item.result.StartedAt
+		worker.CompletedAt = &item.result.EndedAt
+		switch {
+		case item.result.Cancelled:
+			worker.Status = models.JobStatusCancelled
+		case item.result.TimedOut:
+			worker.Status = models.JobStatusTimedOut
+			timedOut = true
+		case item.result.Err != nil:
+			worker.Status = models.JobStatusFailed
+		default:
+			worker.Status = models.JobStatusCompleted
+		}
+		if parsed, e := ParseMetrics(item.result.SummaryJSON, item.result.Stdout, item.result.ExitCode); e == nil {
+			worker.Metrics = &models.DistributedWorkerMetrics{TotalRequests: parsed.TotalRequests, SuccessfulRequests: parsed.SuccessfulRequests, FailedRequests: parsed.FailedRequests, AverageLatency: parsed.AverageLatency, MinLatency: parsed.MinLatency, MaxLatency: parsed.MaxLatency, MedianLatency: parsed.MedianLatency, P90Latency: parsed.P90Latency, P95Latency: parsed.P95Latency, P99Latency: parsed.P99Latency, RequestsPerSecond: parsed.RequestsPerSecond, ErrorRate: parsed.ErrorRate, TotalIterations: parsed.TotalIterations, ActualVirtualUsers: parsed.ActualVirtualUsers}
+		}
+		_ = r.distributedStore.SaveDistributedWorkerResult(context.Background(), worker)
+		if worker.Status != models.JobStatusCompleted {
+			failed = true
+			cancel()
+		}
+		if r.distributedMetrics != nil {
+			execution := time.Duration(-1)
+			if !item.result.StartedAt.IsZero() && !item.result.EndedAt.IsZero() {
+				execution = item.result.EndedAt.Sub(item.result.StartedAt)
+			}
+			_, wasReady := readyAt[item.worker.ID]
+			r.distributedMetrics.RecordDistributedWorkerFinished(wasReady, execution, worker.Status != models.JobStatusCompleted)
+		}
+	}
+	readinessTicker := time.NewTicker(200 * time.Millisecond)
+	defer readinessTicker.Stop()
+	ready := make([]bool, len(workers))
+	readyCount := 0
+	for readyCount < len(workers) && time.Now().Before(startAt) {
+		for i, child := range workers {
+			if ready[i] {
+				continue
+			}
+			jobName, _, _ := k8sResourceNames(child.ID)
+			pods, e := r.listJobPods(groupCtx, r.cfg.Namespace, jobName)
+			if e == nil {
+				for _, pod := range pods {
+					for _, condition := range pod.Status.Conditions {
+						if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
+							ready[i] = true
+							readyCount++
+							if child.StartedAt == nil {
+								now := time.Now().UTC()
+								child.StartedAt = &now
+								readyAt[child.ID] = now
+								if r.distributedMetrics != nil {
+									r.distributedMetrics.RecordDistributedWorkerReady(now.Sub(started))
+								}
+								_ = r.distributedStore.UpdateDistributedWorkerK8sMetadata(ctx, child.ID, r.cfg.Namespace, jobName, pod.Name)
+							}
+							break
+						}
+					}
+					if ready[i] {
+						break
+					}
+				}
+			}
+		}
+		select {
+		case item := <-results:
+			remaining--
+			process(item)
+			if failed {
+				for remaining > 0 {
+					process(<-results)
+					remaining--
+				}
+				return RunResult{Stdout: "Distributed worker startup failed; remaining workers were cancelled.", ExitCode: -1, StartedAt: started, EndedAt: time.Now().UTC(), Err: errors.New("a distributed worker failed before coordinated start")}
+			}
+		case <-ctx.Done():
+			cancel()
+			for remaining > 0 {
+				process(<-results)
+				remaining--
+			}
+			return RunResult{ExitCode: -1, Cancelled: true, StartedAt: started, EndedAt: time.Now().UTC(), Err: context.Canceled}
+		case <-readinessTicker.C:
+		}
+	}
+	if readyCount < len(workers) {
+		cancel()
+		for remaining > 0 {
+			process(<-results)
+			remaining--
+		}
+		return RunResult{Stdout: "Not all distributed workers became ready before the shared start time.", ExitCode: -1, StartedAt: started, EndedAt: time.Now().UTC(), Err: errors.New("distributed worker readiness timeout")}
+	}
+	for remaining > 0 {
+		select {
+		case item := <-results:
+			remaining--
+			process(item)
+		case <-ctx.Done():
+			cancel()
+			for remaining > 0 {
+				process(<-results)
+				remaining--
+			}
+			return RunResult{ExitCode: -1, Cancelled: true, StartedAt: startAt, EndedAt: time.Now().UTC(), Err: context.Canceled}
+		}
+	}
+	if failed {
+		return RunResult{Stdout: "At least one distributed worker failed; all sibling workers were cancelled.", ExitCode: -1, TimedOut: timedOut, StartedAt: startAt, EndedAt: time.Now().UTC(), Err: errors.New("distributed test failed because a worker did not complete")}
+	}
+	parsed := make([]ParsedMetrics, 0, len(workers))
+	for _, child := range workers {
+		res := completed[child.ID].result
+		m, e := ParseMetrics(res.SummaryJSON, res.Stdout, res.ExitCode)
+		if e != nil {
+			return RunResult{ExitCode: -1, StartedAt: startAt, EndedAt: time.Now().UTC(), Err: fmt.Errorf("aggregate worker metrics: %w", e)}
+		}
+		if m.ActualVirtualUsers <= 0 {
+			m.ActualVirtualUsers = child.VirtualUsers
+		}
+		parsed = append(parsed, m)
+	}
+	aggregated, err := AggregateMetrics(parsed, time.Duration(parent.DurationSeconds)*time.Second)
+	if err != nil {
+		return RunResult{ExitCode: -1, StartedAt: startAt, EndedAt: time.Now().UTC(), Err: err}
+	}
+	thresholdsFailed := false
+	for _, item := range completed {
+		if item.result.ThresholdsFailed {
+			thresholdsFailed = true
+		}
+	}
+	aggregated.ThresholdsPassed = !thresholdsFailed
+	return RunResult{Stdout: fmt.Sprintf("Distributed test completed: %d workers, %d VUs, %d requests; latency percentiles merged from 10ms histogram buckets.\n", len(workers), aggregated.ActualVirtualUsers, aggregated.TotalRequests), ExitCode: 0, ThresholdsFailed: thresholdsFailed, StartedAt: startAt, EndedAt: time.Now().UTC(), AggregatedMetrics: &aggregated}
+}
+
+type workerRunResult struct {
+	worker models.DistributedWorkerJob
+	result RunResult
+}
+
+func (r *K8sRunner) ReconcileDistributedJob(ctx context.Context, parent models.TestJob, children []models.DistributedWorkerJob, parentSpec ExecutionSpec) (bool, RunResult) {
+	if len(children) == 0 {
+		return true, RunResult{ExitCode: -1, Err: errors.New("distributed parent has no worker records")}
+	}
+	failed := false
+	timedOut := false
+	pending := false
+	parsed := []ParsedMetrics{}
+	start := parentSpec.StartAt
+	if start.IsZero() && parent.StartedAt != nil {
+		start = parent.StartedAt.UTC()
+	}
+	end := time.Now().UTC()
+	for childIndex := range children {
+		child := children[childIndex]
+		if !child.Status.IsTerminal() {
+			name, _, _ := k8sResourceNames(child.ID)
+			job := models.TestJob{ID: child.ID, K8sNamespace: child.Namespace, K8sJobName: child.K8sJobName}
+			if job.K8sJobName == "" {
+				job.K8sJobName = name
+			}
+			spec := parentSpec
+			spec.JobID = child.ID
+			spec.DistributedWorkerID = child.ID
+			spec.VirtualUsers = child.VirtualUsers
+			done, res := r.ReconcileJob(ctx, job, spec)
+			if !done {
+				pending = true
+				continue
+			}
+			child.Stdout = res.Stdout
+			child.Stderr = res.Stderr
+			code := res.ExitCode
+			child.ExitCode = &code
+			child.CompletedAt = &res.EndedAt
+			if res.Cancelled {
+				child.Status = models.JobStatusCancelled
+			} else if res.TimedOut {
+				child.Status = models.JobStatusTimedOut
+				timedOut = true
+			} else if res.Err != nil {
+				child.Status = models.JobStatusFailed
+			} else {
+				child.Status = models.JobStatusCompleted
+			}
+			if metrics, e := ParseMetrics(res.SummaryJSON, res.Stdout, res.ExitCode); e == nil {
+				child.Metrics = &models.DistributedWorkerMetrics{TotalRequests: metrics.TotalRequests, SuccessfulRequests: metrics.SuccessfulRequests, FailedRequests: metrics.FailedRequests, AverageLatency: metrics.AverageLatency, MinLatency: metrics.MinLatency, MaxLatency: metrics.MaxLatency, MedianLatency: metrics.MedianLatency, P90Latency: metrics.P90Latency, P95Latency: metrics.P95Latency, P99Latency: metrics.P99Latency, RequestsPerSecond: metrics.RequestsPerSecond, ErrorRate: metrics.ErrorRate, TotalIterations: metrics.TotalIterations, ActualVirtualUsers: metrics.ActualVirtualUsers}
+			}
+			if r.distributedStore != nil {
+				_ = r.distributedStore.SaveDistributedWorkerResult(ctx, child)
+			}
+			if child.Status != models.JobStatusCompleted {
+				failed = true
+			}
+			children[childIndex] = child
+		} else if child.Status != models.JobStatusCompleted {
+			failed = true
+			timedOut = timedOut || child.Status == models.JobStatusTimedOut
+		}
+	}
+	if pending && !failed {
+		return false, RunResult{}
+	}
+	if failed {
+		r.CancelDistributedWorkers(ctx, parent, children)
+		return true, RunResult{Stdout: "Distributed test recovery found a failed worker; remaining workers were cancelled.", ExitCode: -1, TimedOut: timedOut, StartedAt: start, EndedAt: end, Err: errors.New("distributed test failed because a worker did not complete")}
+	}
+	for _, child := range children {
+		m, e := ParseMetrics(nil, child.Stdout, valueOrZero(child.ExitCode))
+		if e != nil {
+			return true, RunResult{ExitCode: -1, StartedAt: start, EndedAt: end, Err: fmt.Errorf("recover distributed worker metrics: %w", e)}
+		}
+		if m.ActualVirtualUsers <= 0 {
+			m.ActualVirtualUsers = child.VirtualUsers
+		}
+		parsed = append(parsed, m)
+	}
+	metrics, e := AggregateMetrics(parsed, time.Duration(parent.Configuration.DurationSeconds)*time.Second)
+	if e != nil {
+		return true, RunResult{ExitCode: -1, StartedAt: start, EndedAt: end, Err: e}
+	}
+	return true, RunResult{Stdout: fmt.Sprintf("Recovered distributed test: %d workers, %d VUs, %d requests.\n", len(children), metrics.ActualVirtualUsers, metrics.TotalRequests), ExitCode: 0, StartedAt: start, EndedAt: end, AggregatedMetrics: &metrics}
+}
+
+func valueOrZero(value *int) int {
+	if value == nil {
+		return 0
+	}
+	return *value
+}
+
+func (r *K8sRunner) CancelDistributedWorkers(ctx context.Context, parent models.TestJob, workers []models.DistributedWorkerJob) {
+	for _, child := range workers {
+		jobName, secretName, _ := k8sResourceNames(child.ID)
+		ns := child.Namespace
+		if ns == "" {
+			ns = r.cfg.Namespace
+		}
+		if child.K8sJobName != "" {
+			jobName = child.K8sJobName
+		}
+		r.cleanupResources(ns, jobName, secretName)
+		if !child.Status.IsTerminal() {
+			child.Status = models.JobStatusCancelled
+			child.CompletedAt = timePtr(time.Now().UTC())
+			child.Stderr = "cancelled because the parent distributed test stopped"
+			if r.distributedStore != nil {
+				_ = r.distributedStore.SaveDistributedWorkerResult(ctx, child)
+			}
+		}
+	}
+}
+
+func timePtr(value time.Time) *time.Time { return &value }
 
 // ReconcileJob inspects an active RUNNING test job that already has a k8s_job_name persisted
 // and brings PostgreSQL state in sync with Kubernetes (e.g. after a backend crash/restart).
@@ -280,7 +637,7 @@ func (r *K8sRunner) ReconcileJob(ctx context.Context, job models.TestJob, spec E
 	pods, _ := r.listJobPods(ctx, ns, job.K8sJobName)
 	pod := selectLatestPod(pods)
 	if pod != nil && pod.Name != "" && pod.Name != job.K8sPodName {
-		r.recordK8sMetadata(job.ID, ns, job.K8sJobName, pod.Name)
+		r.recordExecutionMetadata(spec, ns, job.K8sJobName, pod.Name)
 	}
 
 	finished, outcome := r.evaluateState(ctx, ns, k8sJob, pod, spec, jobStartFallback(job))
@@ -363,7 +720,7 @@ func (r *K8sRunner) pollOnce(
 	pod := selectLatestPod(pods)
 	if pod != nil && pod.Name != "" && pod.Name != *trackedPod {
 		*trackedPod = pod.Name
-		r.recordK8sMetadata(spec.JobID, ns, jobName, pod.Name)
+		r.recordExecutionMetadata(spec, ns, jobName, pod.Name)
 	}
 
 	finished, outcome := r.evaluateState(ctx, ns, k8sJob, pod, spec, started)
@@ -508,7 +865,11 @@ func (r *K8sRunner) buildManifests(ns, jobName, secretName, jobLabel, script str
 		},
 	}
 
-	activeDeadline := int64(spec.DurationSeconds+spec.TimeoutSeconds) + int64(r.k6Cfg.ExecutionGracePeriod.Seconds())
+	startDelay := time.Until(spec.StartAt)
+	if spec.StartAt.IsZero() || startDelay < 0 {
+		startDelay = 0
+	}
+	activeDeadline := int64(spec.DurationSeconds+spec.TimeoutSeconds) + int64(startDelay.Seconds()) + int64(r.k6Cfg.ExecutionGracePeriod.Seconds())
 	if activeDeadline < 10 {
 		activeDeadline = 10
 	}
@@ -696,6 +1057,16 @@ func (r *K8sRunner) recordK8sMetadata(jobID, ns, jobName, podName string) {
 	saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = r.tracker.UpdateK8sMetadata(saveCtx, jobID, ns, jobName, podName)
+}
+
+func (r *K8sRunner) recordExecutionMetadata(spec ExecutionSpec, ns, jobName, podName string) {
+	if spec.DistributedWorkerID != "" && r.distributedStore != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = r.distributedStore.UpdateDistributedWorkerK8sMetadata(ctx, spec.DistributedWorkerID, ns, jobName, podName)
+		return
+	}
+	r.recordK8sMetadata(spec.JobID, ns, jobName, podName)
 }
 
 func (r *K8sRunner) cleanupResources(ns, jobName, secretName string) {

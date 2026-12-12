@@ -1,0 +1,19 @@
+{
+  "annotations": {"list": []},
+  "editable": true,
+  "panels": [
+    {"id": 1, "title": "Active distributed tests", "type": "stat", "gridPos": {"h": 5, "w": 6, "x": 0, "y": 0}, "targets": [{"expr": "pertaas_distributed_active_tests", "refId": "A"}]},
+    {"id": 2, "title": "Ready worker pods", "type": "stat", "gridPos": {"h": 5, "w": 6, "x": 6, "y": 0}, "targets": [{"expr": "pertaas_distributed_worker_pods", "refId": "A"}]},
+    {"id": 3, "title": "Worker startup and execution p95", "type": "timeseries", "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0}, "targets": [{"expr": "histogram_quantile(0.95, sum(rate(pertaas_distributed_worker_startup_seconds_bucket[5m])) by (le))", "legendFormat": "startup", "refId": "A"}, {"expr": "histogram_quantile(0.95, sum(rate(pertaas_distributed_worker_execution_seconds_bucket[5m])) by (le))", "legendFormat": "execution", "refId": "B"}]},
+    {"id": 4, "title": "Worker failures (1h)", "type": "timeseries", "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8}, "targets": [{"expr": "increase(pertaas_distributed_worker_failures_total[1h])", "refId": "A"}]},
+    {"id": 5, "title": "Parent completions (1h)", "type": "timeseries", "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8}, "targets": [{"expr": "increase(pertaas_distributed_tests_completed_total[1h])", "legendFormat": "{{status}}", "refId": "A"}]},
+    {"id": 6, "title": "Worker pod memory (cAdvisor)", "type": "timeseries", "gridPos": {"h": 8, "w": 24, "x": 0, "y": 16}, "targets": [{"expr": "sum(container_memory_working_set_bytes{namespace=\"pertaas-workers\",pod=~\"pertaas-k6-.*\"})", "legendFormat": "memory", "refId": "A"}]}
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["pertaas", "distributed"],
+  "time": {"from": "now-6h", "to": "now"},
+  "title": "PerTaaS - Distributed Load Generation",
+  "uid": "pertaas-distributed",
+  "version": 1
+}

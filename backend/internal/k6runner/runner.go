@@ -18,22 +18,23 @@ import (
 )
 
 const (
-	maxCapturedOutputBytes = 256 * 1024 // 256 KiB per stream
+	maxCapturedOutputBytes = 2 * 1024 * 1024 // retain bounded custom histogram summaries
 	k6ExitThresholdsFailed = 99
 )
 
 // RunResult holds the separated stdout/stderr output, summary JSON, timing, and outcome of a k6 run.
 type RunResult struct {
-	Stdout           string
-	Stderr           string
-	SummaryJSON      []byte
-	ExitCode         int
-	ThresholdsFailed bool
-	TimedOut         bool
-	Cancelled        bool
-	StartedAt        time.Time
-	EndedAt          time.Time
-	Err              error
+	Stdout            string
+	Stderr            string
+	SummaryJSON       []byte
+	ExitCode          int
+	ThresholdsFailed  bool
+	TimedOut          bool
+	Cancelled         bool
+	StartedAt         time.Time
+	EndedAt           time.Time
+	Err               error
+	AggregatedMetrics *ParsedMetrics
 }
 
 // Runner executes generated k6 scripts inside isolated temporary directories using os/exec.

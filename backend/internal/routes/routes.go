@@ -116,6 +116,7 @@ func NewRouterWithDeps(deps RouterDeps, cfg config.Config, logger *log.Logger) h
 		mux.Handle("POST /api/tests", requireAuth(runScope(http.HandlerFunc(deps.TestJobs.Submit))))
 		mux.Handle("GET /api/tests", requireAuth(readScope(http.HandlerFunc(deps.TestJobs.List))))
 		mux.Handle("GET /api/tests/{id}", requireAuth(readScope(http.HandlerFunc(deps.TestJobs.Get))))
+		mux.Handle("GET /api/tests/{id}/workers", requireAuth(readScope(http.HandlerFunc(deps.TestJobs.Workers))))
 		mux.Handle("POST /api/tests/{id}/stop", requireAuth(runScope(http.HandlerFunc(deps.TestJobs.Stop))))
 	}
 

@@ -60,6 +60,19 @@ func TestGenerateScriptSafeEncodingAndRedaction(t *testing.T) {
 	}
 }
 
+func TestGeneratedDistributedScriptUsesSharedStartAndMergeableHistogram(t *testing.T) {
+	startAt := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	script, err := GenerateScript(ExecutionSpec{JobID: "child", URL: "https://example.com", Method: "GET", VirtualUsers: 334, DurationSeconds: 10, TimeoutSeconds: 5, StartAt: startAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"START_AT_MS = 1797076800000", "while (Date.now() < START_AT_MS)", "new Counter('latency_bucket_' + i)", "metric.values.count", "LATENCY_BUCKET_WIDTH_MS = 10", "vus: 334"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("generated script missing %q", want)
+		}
+	}
+}
+
 func TestGenerateScriptValidationErrors(t *testing.T) {
 	cases := []ExecutionSpec{
 		{URL: "https://example.com", Method: "TRACE", VirtualUsers: 1, DurationSeconds: 1, TimeoutSeconds: 1},

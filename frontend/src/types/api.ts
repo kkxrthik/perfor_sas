@@ -157,10 +157,18 @@ export interface TestJobConfigSnapshot {
   auth: TestAuthPreview;
   body?: string;
   thresholds?: PerformanceThresholds;
+  distributed?: {worker_count:number;strategy:string;allocations:number[];start_at?:string};
 }
 
 export interface SubmitTestRequest extends TestConfigInput {
   endpoint_id?: string;
+  worker_count?: number;
+}
+
+export interface DistributedWorkerJob {
+  id:string;parent_job_id:string;worker_index:number;virtual_users:number;status:JobStatus;
+  namespace?:string;k8s_job_name?:string;pod_name?:string;stdout?:string;stderr?:string;
+  metrics?:{total_requests:number;successful_requests:number;failed_requests:number;average_latency:number;p95_latency:number;p99_latency:number;requests_per_second:number;error_rate:number};
 }
 
 export interface TestJob {

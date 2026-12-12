@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"reflect"
 	"sort"
 	"sync"
 	"testing"
@@ -346,6 +347,24 @@ func TestTestJobServiceLifecycleOwnershipAndConcurrency(t *testing.T) {
 	// Stopping already-cancelled job2 fails safely
 	if _, err := svc.StopJob(ctx, userA, job2.ID); !errors.Is(err, ErrInvalidJobTransition) {
 		t.Fatalf("StopJob(already cancelled) = %v, want ErrInvalidJobTransition", err)
+	}
+}
+
+func TestDistributedSubmissionRequiresKubernetesAndStoresEvenAllocation(t *testing.T) {
+	limits := config.TestLimitsConfig{MaxVirtualUsers: 1000, MaxTestDurationSeconds: 120, MaxRequestTimeoutSeconds: 30, MaxRequestSizeBytes: 4096, MaxActiveJobsPerUser: 2, MaxConcurrentJobsGlobal: 2, MaxConcurrentJobsPerUser: 1}
+	svc, _ := newTestJobServiceForUnitTest(t, limits)
+	userID := uuid.NewString()
+	req := models.SubmitTestRequest{URL: "https://test.k6.io", Method: "GET", VirtualUsers: 1000, DurationSeconds: 10, TimeoutSeconds: 5, WorkerCount: 3}
+	if _, err := svc.SubmitTest(context.Background(), userID, req); err == nil {
+		t.Fatal("expected distributed execution to be rejected outside Kubernetes mode")
+	}
+	svc.SetDistributedExecutionEnabled(true)
+	job, err := svc.SubmitTest(context.Background(), userID, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Configuration.Distributed == nil || !reflect.DeepEqual(job.Configuration.Distributed.Allocations, []int{334, 333, 333}) {
+		t.Fatalf("unexpected distributed configuration: %+v", job.Configuration.Distributed)
 	}
 }
 

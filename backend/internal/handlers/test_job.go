@@ -82,6 +82,26 @@ func (h *TestJobHandler) Get(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]models.TestJob{"job": job})
 }
 
+func (h *TestJobHandler) Workers(w http.ResponseWriter, r *http.Request) {
+	identity, ok := requireTestJobCaller(w, r, h.jobs)
+	if !ok {
+		return
+	}
+	lister, ok := h.jobs.(interface {
+		ListDistributedWorkers(context.Context, string, string) ([]models.DistributedWorkerJob, error)
+	})
+	if !ok {
+		writeJSONError(w, http.StatusServiceUnavailable, "distributed worker details unavailable")
+		return
+	}
+	items, err := lister.ListDistributedWorkers(r.Context(), identity.UserID, r.PathValue("id"))
+	if err != nil {
+		handleTestJobError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workers": items})
+}
+
 // Stop handles POST /api/tests/{id}/stop.
 func (h *TestJobHandler) Stop(w http.ResponseWriter, r *http.Request) {
 	identity, ok := requireTestJobCaller(w, r, h.jobs)

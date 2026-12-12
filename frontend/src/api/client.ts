@@ -4,6 +4,7 @@ import type {
   AuthResult,
   AuthType,
   DashboardSummary,
+  DistributedWorkerJob,
   Endpoint,
   HttpMethod,
   SubmitTestRequest,
@@ -250,6 +251,8 @@ export const api = {
   getTest(id: string): Promise<{ job: TestJob }> {
     return request<{ job: TestJob }>(`/api/tests/${encodeURIComponent(id)}`);
   },
+
+  getTestWorkers(id:string):Promise<{workers:DistributedWorkerJob[]}>{return request(`/api/tests/${encodeURIComponent(id)}/workers`);},
 
   stopTest(id: string): Promise<{ job: TestJob }> {
     return request<{ job: TestJob }>(`/api/tests/${encodeURIComponent(id)}/stop`, {

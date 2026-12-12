@@ -94,6 +94,7 @@ func main() {
 	testConfigHandler := handlers.NewTestConfigHandler(testConfigSvc)
 
 	testJobSvc := service.NewTestJobService(testJobRepo, appRepo, testConfigSvc, cfg.TestLimits)
+	testJobSvc.SetDistributedExecutionEnabled(cfg.K6.ExecutionMode == "kubernetes")
 	testJobHandler := handlers.NewTestJobHandler(testJobSvc)
 
 	testResultSvc := service.NewTestResultService(testJobRepo, testResultRepo)
@@ -125,6 +126,7 @@ func main() {
 			}
 			k8sMetaStore, _ := testJobRepo.(repository.K8sMetadataStore)
 			k8sRunner := k6runner.NewK8sRunner(cfg.K8s, cfg.K6, k8sClient, k8sMetaStore)
+			k8sRunner.SetDistributedMetrics(metricsCollector)
 			if nsErr := k8sRunner.EnsureNamespace(context.Background()); nsErr != nil {
 				logger.Printf("warning: failed to ensure Kubernetes worker namespace %q (%v)", cfg.K8s.Namespace, nsErr)
 			}

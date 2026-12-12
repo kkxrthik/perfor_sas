@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/google/uuid"
@@ -29,16 +30,21 @@ type JobExecutionHooks interface {
 
 // TestJobService manages test job submission, queueing, ownership, cancellation, and safe worker claiming.
 type TestJobService struct {
-	jobRepo       repository.TestJobRepository
-	appRepo       repository.ApplicationRepository
-	configService *TestConfigService
-	limits        config.TestLimitsConfig
-	hooks         JobExecutionHooks
+	jobRepo                     repository.TestJobRepository
+	appRepo                     repository.ApplicationRepository
+	configService               *TestConfigService
+	limits                      config.TestLimitsConfig
+	hooks                       JobExecutionHooks
+	distributedExecutionEnabled bool
 }
 
 // SetExecutionHooks attaches optional worker notification and cancellation hooks.
 func (s *TestJobService) SetExecutionHooks(hooks JobExecutionHooks) {
 	s.hooks = hooks
+}
+
+func (s *TestJobService) SetDistributedExecutionEnabled(enabled bool) {
+	s.distributedExecutionEnabled = enabled
 }
 
 // NotifyQueued wakes the worker after an externally coordinated queue transaction commits.
@@ -157,6 +163,20 @@ func (s *TestJobService) SubmitTest(ctx context.Context, userID string, req mode
 	if err != nil {
 		return models.TestJob{}, err
 	}
+	if req.WorkerCount < 0 || req.WorkerCount > models.MaxDistributedWorkers {
+		return models.TestJob{}, &ValidationError{Message: fmt.Sprintf("worker_count must be between 0 and %d", models.MaxDistributedWorkers)}
+	}
+	var distributed *models.DistributedExecutionConfig
+	if req.WorkerCount > 1 {
+		if !s.distributedExecutionEnabled {
+			return models.TestJob{}, &ValidationError{Message: "distributed execution is available only in Kubernetes mode"}
+		}
+		allocations, allocationErr := models.AllocateVirtualUsers(norm.virtualUsers, req.WorkerCount)
+		if allocationErr != nil {
+			return models.TestJob{}, &ValidationError{Message: allocationErr.Error()}
+		}
+		distributed = &models.DistributedExecutionConfig{WorkerCount: req.WorkerCount, Strategy: "EVEN", Allocations: allocations}
+	}
 
 	encryptedSecrets, err := s.configService.encryptSecrets(norm.secrets)
 	if err != nil {
@@ -184,6 +204,7 @@ func (s *TestJobService) SubmitTest(ctx context.Context, userID string, req mode
 			Auth:            norm.authPreview,
 			Body:            norm.body,
 			Thresholds:      norm.thresholds,
+			Distributed:     distributed,
 		},
 		EncryptedSecrets: encryptedSecrets,
 		Status:           models.JobStatusQueued,
@@ -236,6 +257,27 @@ func (s *TestJobService) GetJob(ctx context.Context, userID, jobID string) (mode
 		return models.TestJob{}, ErrForbidden
 	}
 	return job, nil
+}
+
+// ListDistributedWorkers exposes child state only after verifying ownership of the parent job.
+func (s *TestJobService) ListDistributedWorkers(ctx context.Context, userID, parentID string) ([]models.DistributedWorkerJob, error) {
+	if s.jobRepo == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if _, err := s.GetJob(ctx, userID, parentID); err != nil {
+		return nil, err
+	}
+	store, ok := s.jobRepo.(interface {
+		ListDistributedWorkers(context.Context, string) ([]models.DistributedWorkerJob, error)
+	})
+	if !ok {
+		return nil, ErrServiceUnavailable
+	}
+	items, err := store.ListDistributedWorkers(ctx, parentID)
+	if err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 // StopJob safely cancels a QUEUED or RUNNING job owned by userID.

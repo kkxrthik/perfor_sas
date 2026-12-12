@@ -22,6 +22,7 @@ import (
 
 	"github.com/kkxrthik/perfor_sas/backend/internal/config"
 	"github.com/kkxrthik/perfor_sas/backend/internal/models"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 type recordedK8sMeta struct {
@@ -448,6 +449,38 @@ func TestK8sRunnerBuildManifestsSecurityAndSecrets(t *testing.T) {
 		if strings.Contains(string(jobJSON), secret) {
 			t.Fatalf("Kubernetes Job spec leaked secret %q outside Secret resource", secret)
 		}
+	}
+}
+
+type distributedStoreStub struct{}
+
+func (distributedStoreStub) ListDistributedWorkers(context.Context, string) ([]models.DistributedWorkerJob, error) {
+	return nil, nil
+}
+func (distributedStoreStub) SaveDistributedWorkerResult(context.Context, models.DistributedWorkerJob) error {
+	return nil
+}
+func (distributedStoreStub) UpdateDistributedWorkerK8sMetadata(context.Context, string, string, string, string) error {
+	return nil
+}
+func (distributedStoreStub) ListActiveDistributedParents(context.Context) ([]models.TestJob, error) {
+	return nil, nil
+}
+func (distributedStoreStub) SetDistributedStartAt(context.Context, string, time.Time) error {
+	return nil
+}
+
+func TestRunDistributedRejectsAllocationMismatchWithoutCreatingJobs(t *testing.T) {
+	runner := NewK8sRunner(config.K8sConfig{}, config.K6Config{}, fake.NewSimpleClientset(), newMemK8sTracker())
+	runner.SetDistributedWorkerStore(distributedStoreStub{})
+	parent := ExecutionSpec{JobID: "parent", VirtualUsers: 1000, DurationSeconds: 10, TimeoutSeconds: 5}
+	children := []models.DistributedWorkerJob{{ID: "child-1", VirtualUsers: 500}, {ID: "child-2", VirtualUsers: 499}}
+	result := runner.RunDistributed(context.Background(), parent, children)
+	if result.Err == nil || !strings.Contains(result.Err.Error(), "do not equal") {
+		t.Fatalf("expected allocation mismatch error, got %+v", result)
+	}
+	if actions := runner.client.(*fake.Clientset).Actions(); len(actions) != 0 {
+		t.Fatalf("invalid allocation made Kubernetes API calls: %+v", actions)
 	}
 }
 

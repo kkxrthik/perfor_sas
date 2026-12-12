@@ -31,6 +31,16 @@ type JobReconciler interface {
 	ReconcileJob(ctx context.Context, job models.TestJob, spec k6runner.ExecutionSpec) (done bool, res k6runner.RunResult)
 }
 
+type DistributedJobExecutor interface {
+	RunDistributed(context.Context, k6runner.ExecutionSpec, []models.DistributedWorkerJob) k6runner.RunResult
+}
+type DistributedJobReconciler interface {
+	ReconcileDistributedJob(context.Context, models.TestJob, []models.DistributedWorkerJob, k6runner.ExecutionSpec) (bool, k6runner.RunResult)
+}
+type DistributedJobCanceller interface {
+	CancelDistributedWorkers(context.Context, models.TestJob, []models.DistributedWorkerJob)
+}
+
 // TargetURLValidator re-validates a stored endpoint URL immediately before execution.
 type TargetURLValidator interface {
 	RevalidateForExecution(ctx context.Context, targetURL string) ([]netip.Addr, error)
@@ -55,9 +65,10 @@ type Worker struct {
 
 	notifyCh chan struct{}
 
-	mu            sync.Mutex
-	activeCancels map[string]context.CancelFunc
-	wg            sync.WaitGroup
+	mu               sync.Mutex
+	activeCancels    map[string]context.CancelFunc
+	wg               sync.WaitGroup
+	distributedStore repository.DistributedWorkerStore
 }
 
 // SetResultRepository attaches persistence for parsed k6 performance metrics.
@@ -112,6 +123,9 @@ func NewWorker(
 	if rec, ok := executor.(JobReconciler); ok {
 		w.reconciler = rec
 	}
+	if store, ok := jobRepo.(repository.DistributedWorkerStore); ok {
+		w.distributedStore = store
+	}
 	return w
 }
 
@@ -130,6 +144,16 @@ func (w *Worker) CancelRunningJob(jobID string) {
 	w.mu.Unlock()
 	if ok && cancel != nil {
 		cancel()
+		return
+	}
+	if w.distributedStore != nil {
+		if parent, err := w.jobRepo.GetByID(context.Background(), jobID); err == nil && parent.Configuration.Distributed != nil {
+			if children, e := w.distributedStore.ListDistributedWorkers(context.Background(), jobID); e == nil {
+				if c, ok := w.executor.(DistributedJobCanceller); ok {
+					c.CancelDistributedWorkers(context.Background(), parent, children)
+				}
+			}
+		}
 	}
 }
 
@@ -203,6 +227,32 @@ func (w *Worker) ReconcileOnce(ctx context.Context) error {
 			continue
 		}
 		w.saveJobOutcome(context.Background(), job.ID, res, false, 0)
+	}
+	if w.distributedStore != nil {
+		parents, e := w.distributedStore.ListActiveDistributedParents(ctx)
+		if e != nil {
+			return e
+		}
+		if reconciler, ok := w.executor.(DistributedJobReconciler); ok {
+			for _, parent := range parents {
+				if w.isLocallyActive(parent.ID) {
+					continue
+				}
+				children, listErr := w.distributedStore.ListDistributedWorkers(ctx, parent.ID)
+				if listErr != nil {
+					continue
+				}
+				var secrets service.ProtectedSecrets
+				if parent.EncryptedSecrets != "" && w.configSvc != nil {
+					secrets, _ = w.configSvc.DecryptRawSecrets(parent.EncryptedSecrets)
+				}
+				spec := buildExecutionSpec(parent, secrets)
+				done, res := reconciler.ReconcileDistributedJob(ctx, parent, children, spec)
+				if done {
+					w.saveJobOutcome(context.Background(), parent.ID, res, false, 0)
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -304,7 +354,20 @@ func (w *Worker) executeClaimedJob(parentCtx context.Context, job models.TestJob
 	for _, ip := range validatedIPs {
 		spec.ResolvedIPs = append(spec.ResolvedIPs, ip.String())
 	}
-	res := w.executor.Run(jobCtx, spec)
+	var res k6runner.RunResult
+	if job.Configuration.Distributed != nil {
+		if w.distributedStore == nil {
+			res = k6runner.RunResult{ExitCode: -1, StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(), Err: errors.New("distributed worker persistence unavailable")}
+		} else if executor, ok := w.executor.(DistributedJobExecutor); !ok {
+			res = k6runner.RunResult{ExitCode: -1, StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(), Err: errors.New("executor does not support distributed jobs")}
+		} else if children, listErr := w.distributedStore.ListDistributedWorkers(jobCtx, job.ID); listErr != nil {
+			res = k6runner.RunResult{ExitCode: -1, StartedAt: time.Now().UTC(), EndedAt: time.Now().UTC(), Err: fmt.Errorf("load distributed workers: %w", listErr)}
+		} else {
+			res = executor.RunDistributed(jobCtx, spec, children)
+		}
+	} else {
+		res = w.executor.Run(jobCtx, spec)
+	}
 	w.saveJobOutcome(saveCtx, job.ID, res, true, time.Since(execStart))
 }
 
@@ -360,10 +423,16 @@ func (w *Worker) persistParsedMetrics(ctx context.Context, job models.TestJob, r
 		return
 	}
 
-	parsed, err := k6runner.ParseMetrics(res.SummaryJSON, res.Stdout, res.ExitCode)
-	if err != nil {
-		w.logger.Printf("skipping metrics persistence for job id=%s: %v", job.ID, err)
-		return
+	var parsed k6runner.ParsedMetrics
+	if res.AggregatedMetrics != nil {
+		parsed = *res.AggregatedMetrics
+	} else {
+		var err error
+		parsed, err = k6runner.ParseMetrics(res.SummaryJSON, res.Stdout, res.ExitCode)
+		if err != nil {
+			w.logger.Printf("skipping metrics persistence for job id=%s: %v", job.ID, err)
+			return
+		}
 	}
 
 	if res.ThresholdsFailed {
@@ -471,7 +540,7 @@ func buildExecutionSpec(job models.TestJob, secrets service.ProtectedSecrets) k6
 		}
 	}
 
-	return k6runner.ExecutionSpec{
+	spec := k6runner.ExecutionSpec{
 		JobID:           job.ID,
 		URL:             job.Configuration.URL,
 		Method:          job.Configuration.Method,
@@ -481,4 +550,8 @@ func buildExecutionSpec(job models.TestJob, secrets service.ProtectedSecrets) k6
 		Headers:         headers,
 		Body:            job.Configuration.Body,
 	}
+	if job.Configuration.Distributed != nil && job.Configuration.Distributed.StartAt != nil {
+		spec.StartAt = *job.Configuration.Distributed.StartAt
+	}
+	return spec
 }

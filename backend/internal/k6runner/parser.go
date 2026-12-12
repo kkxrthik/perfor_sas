@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ErrMetricsUnavailable indicates neither summary JSON nor stdout contained valid k6 metrics.
@@ -30,10 +32,17 @@ type ParsedMetrics struct {
 	TotalIterations    int64
 	ActualVirtualUsers int
 	ThresholdsPassed   bool
+	LatencyHistogram   []LatencyHistogramBucket
+}
+
+type LatencyHistogramBucket struct {
+	Milliseconds int   `json:"milliseconds"`
+	Count        int64 `json:"count"`
 }
 
 type k6SummaryExport struct {
-	Metrics map[string]k6SummaryMetric `json:"metrics"`
+	Metrics          map[string]k6SummaryMetric `json:"metrics"`
+	LatencyHistogram [][2]float64               `json:"latency_histogram"`
 }
 
 type k6SummaryMetric struct {
@@ -50,6 +59,70 @@ type k6SummaryMetric struct {
 	Passes     *float64                 `json:"passes"`
 	Fails      *float64                 `json:"fails"`
 	Thresholds map[string]k6ThresholdOK `json:"thresholds"`
+	Values     *k6SummaryMetricValues   `json:"values"`
+}
+
+type k6SummaryMetricValues struct {
+	Count  *float64 `json:"count"`
+	Rate   *float64 `json:"rate"`
+	Value  *float64 `json:"value"`
+	Max    *float64 `json:"max"`
+	Min    *float64 `json:"min"`
+	Avg    *float64 `json:"avg"`
+	Med    *float64 `json:"med"`
+	P90    *float64 `json:"p(90)"`
+	P95    *float64 `json:"p(95)"`
+	P99    *float64 `json:"p(99)"`
+	Passes *float64 `json:"passes"`
+	Fails  *float64 `json:"fails"`
+}
+
+func (m *k6SummaryMetric) UnmarshalJSON(raw []byte) error {
+	type plain k6SummaryMetric
+	var value plain
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return err
+	}
+	*m = k6SummaryMetric(value)
+	if v := m.Values; v != nil {
+		if m.Count == nil {
+			m.Count = v.Count
+		}
+		if m.Rate == nil {
+			m.Rate = v.Rate
+		}
+		if m.Value == nil {
+			m.Value = v.Value
+		}
+		if m.Max == nil {
+			m.Max = v.Max
+		}
+		if m.Min == nil {
+			m.Min = v.Min
+		}
+		if m.Avg == nil {
+			m.Avg = v.Avg
+		}
+		if m.Med == nil {
+			m.Med = v.Med
+		}
+		if m.P90 == nil {
+			m.P90 = v.P90
+		}
+		if m.P95 == nil {
+			m.P95 = v.P95
+		}
+		if m.P99 == nil {
+			m.P99 = v.P99
+		}
+		if m.Passes == nil {
+			m.Passes = v.Passes
+		}
+		if m.Fails == nil {
+			m.Fails = v.Fails
+		}
+	}
+	return nil
 }
 
 type k6ThresholdOK struct {
@@ -59,6 +132,23 @@ type k6ThresholdOK struct {
 // ParseMetrics extracts performance metrics from k6 --summary-export JSON, falling back to stdout
 // when summary JSON is missing or malformed. Handles incomplete output safely.
 func ParseMetrics(summaryJSON []byte, stdout string, exitCode int) (ParsedMetrics, error) {
+	if strings.TrimSpace(stdout) != "" {
+		// Kubernetes logs mix the JSON line returned by k6 handleSummary with ordinary
+		// runner output. Find the emitted JSON record so its mergeable histogram survives.
+		lines := strings.Split(stdout, "\n")
+		for i := len(lines) - 1; i >= 0; i-- {
+			line := strings.TrimSpace(lines[i])
+			if !strings.HasPrefix(line, "{") {
+				continue
+			}
+			if parsed, err := parseSummaryJSON([]byte(line), exitCode); err == nil && len(parsed.LatencyHistogram) > 0 {
+				return parsed, nil
+			}
+		}
+		if parsed, err := parseSummaryJSON([]byte(stdout), exitCode); err == nil && len(parsed.LatencyHistogram) > 0 {
+			return parsed, nil
+		}
+	}
 	if len(strings.TrimSpace(string(summaryJSON))) > 0 {
 		if parsed, err := parseSummaryJSON(summaryJSON, exitCode); err == nil {
 			return parsed, nil
@@ -113,6 +203,20 @@ func parseSummaryJSON(raw []byte, exitCode int) (ParsedMetrics, error) {
 	if hasIters && iterMetric.Count != nil {
 		out.TotalIterations = clampNonNegInt64(*iterMetric.Count)
 	}
+	if len(doc.LatencyHistogram) > 0 {
+		out.LatencyHistogram = make([]LatencyHistogramBucket, 0, len(doc.LatencyHistogram))
+		for _, pair := range doc.LatencyHistogram {
+			idx := int(clampNonNegInt64(pair[0]))
+			count := clampNonNegInt64(pair[1])
+			if count > 0 {
+				out.LatencyHistogram = append(out.LatencyHistogram, LatencyHistogramBucket{Milliseconds: idx, Count: count})
+			}
+		}
+		out.MedianLatency = histogramPercentile(out.LatencyHistogram, out.TotalRequests, 0.50)
+		out.P90Latency = histogramPercentile(out.LatencyHistogram, out.TotalRequests, 0.90)
+		out.P95Latency = histogramPercentile(out.LatencyHistogram, out.TotalRequests, 0.95)
+		out.P99Latency = histogramPercentile(out.LatencyHistogram, out.TotalRequests, 0.99)
+	}
 
 	if failedMetric, ok := doc.Metrics["http_req_failed"]; ok {
 		// In k6, http_req_failed is a Rate metric: passes = failed requests, fails = successful requests.
@@ -124,6 +228,8 @@ func parseSummaryJSON(raw []byte, exitCode int) (ParsedMetrics, error) {
 		}
 		if failedMetric.Value != nil {
 			out.ErrorRate = clampRate(*failedMetric.Value)
+		} else if failedMetric.Rate != nil {
+			out.ErrorRate = clampRate(*failedMetric.Rate)
 		}
 	}
 
@@ -180,6 +286,76 @@ func parseSummaryJSON(raw []byte, exitCode int) (ParsedMetrics, error) {
 	}
 
 	return out, nil
+}
+
+func histogramPercentile(buckets []LatencyHistogramBucket, total int64, p float64) float64 {
+	if total <= 0 {
+		return 0
+	}
+	rank := int64(math.Ceil(float64(total) * p))
+	if rank < 1 {
+		rank = 1
+	}
+	var seen int64
+	for _, b := range buckets {
+		seen += b.Count
+		if seen >= rank {
+			return float64(b.Milliseconds)
+		}
+	}
+	return 60001
+}
+
+// AggregateMetrics combines worker counters, request-weighted means and merged latency buckets.
+// Percentiles come from the merged histogram rather than an average of per-worker percentiles.
+func AggregateMetrics(workers []ParsedMetrics, duration time.Duration) (ParsedMetrics, error) {
+	if len(workers) == 0 || duration <= 0 {
+		return ParsedMetrics{}, errors.New("distributed metrics require workers and positive duration")
+	}
+	merged := ParsedMetrics{ThresholdsPassed: true}
+	hist := map[int]int64{}
+	weightedLatency := 0.0
+	hasHistogram := false
+	for _, m := range workers {
+		merged.TotalRequests += m.TotalRequests
+		merged.SuccessfulRequests += m.SuccessfulRequests
+		merged.FailedRequests += m.FailedRequests
+		merged.TotalIterations += m.TotalIterations
+		merged.ActualVirtualUsers += m.ActualVirtualUsers
+		merged.ThresholdsPassed = merged.ThresholdsPassed && m.ThresholdsPassed
+		if m.TotalRequests > 0 {
+			weightedLatency += m.AverageLatency * float64(m.TotalRequests)
+			if merged.MinLatency == 0 || m.MinLatency < merged.MinLatency {
+				merged.MinLatency = m.MinLatency
+			}
+			if m.MaxLatency > merged.MaxLatency {
+				merged.MaxLatency = m.MaxLatency
+			}
+		}
+		for _, b := range m.LatencyHistogram {
+			hasHistogram = true
+			hist[b.Milliseconds] += b.Count
+		}
+	}
+	if merged.TotalRequests > 0 {
+		merged.AverageLatency = weightedLatency / float64(merged.TotalRequests)
+		merged.ErrorRate = float64(merged.FailedRequests) / float64(merged.TotalRequests)
+	}
+	merged.RequestsPerSecond = float64(merged.TotalRequests) / duration.Seconds()
+	if !hasHistogram {
+		return ParsedMetrics{}, errors.New("distributed worker summary omitted latency histogram; cannot aggregate percentiles")
+	}
+	for bucket, count := range hist {
+		merged.LatencyHistogram = append(merged.LatencyHistogram, LatencyHistogramBucket{Milliseconds: bucket, Count: count})
+	}
+	sort.Slice(merged.LatencyHistogram, func(i, j int) bool {
+		return merged.LatencyHistogram[i].Milliseconds < merged.LatencyHistogram[j].Milliseconds
+	})
+	merged.MedianLatency = histogramPercentile(merged.LatencyHistogram, merged.TotalRequests, .5)
+	merged.P90Latency = histogramPercentile(merged.LatencyHistogram, merged.TotalRequests, .90)
+	merged.P95Latency = histogramPercentile(merged.LatencyHistogram, merged.TotalRequests, .95)
+	merged.P99Latency = histogramPercentile(merged.LatencyHistogram, merged.TotalRequests, .99)
+	return merged, nil
 }
 
 var (
