@@ -26,3 +26,6 @@ PerTaaS (Performance Testing as a Service) provides a web control plane and dist
 
 6. **Scheduled execution**
    - PostgreSQL stores recurrence, next-run state, and execution history. A polling scheduler claims due rows with database locking and submits them through the existing test-job queue; the existing worker runs k6 locally, in Docker, or in Kubernetes. See [scheduled testing](scheduled-testing.md) for recurrence and recovery semantics.
+
+7. **Reusable templates**
+   - PostgreSQL stores versioned platform and user template metadata plus redacted configuration defaults. Applying a template copies safe defaults into the existing configuration workflow; normal URL validation, secret handling, and immutable job snapshots remain authoritative. See [reusable templates](test-templates.md).

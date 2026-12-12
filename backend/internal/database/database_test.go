@@ -73,8 +73,8 @@ func TestLoadMigrationsFromEmbeddedFS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations(migrations.Files) failed: %v", err)
 	}
-	if len(migs) != 11 {
-		t.Fatalf("len(migs) = %d, want 11", len(migs))
+	if len(migs) != 12 {
+		t.Fatalf("len(migs) = %d, want 12", len(migs))
 	}
 	if migs[0].Version != 1 || migs[0].Name != "init" {
 		t.Errorf("unexpected first migration metadata: %+v", migs[0])
@@ -109,10 +109,29 @@ func TestLoadMigrationsFromEmbeddedFS(t *testing.T) {
 	if migs[10].Version != 11 || migs[10].Name != "create_test_schedules" {
 		t.Errorf("unexpected eleventh migration metadata: %+v", migs[10])
 	}
+	if migs[11].Version != 12 || migs[11].Name != "create_test_templates" {
+		t.Errorf("unexpected twelfth migration metadata: %+v", migs[11])
+	}
 	for _, mig := range migs {
 		if strings.TrimSpace(mig.UpSQL) == "" || strings.TrimSpace(mig.DownSQL) == "" {
 			t.Errorf("expected non-empty up and down SQL in migration %06d_%s", mig.Version, mig.Name)
 		}
+	}
+}
+
+func TestTemplateMigrationSeedsSafeBuiltIns(t *testing.T) {
+	sql, err := migrations.Files.ReadFile("000012_create_test_templates.up.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(sql)
+	for _, name := range []string{"REST API Load", "Login API", "Product Search API", "Checkout API", "Payment API", "Stress Test", "Smoke Performance", "Endurance Test"} {
+		if !strings.Contains(content, name) {
+			t.Errorf("template migration missing built-in %q", name)
+		}
+	}
+	if strings.Contains(content, "https://") || strings.Contains(content, "Bearer ") {
+		t.Fatal("built-in templates must not contain target URLs or credentials")
 	}
 }
 

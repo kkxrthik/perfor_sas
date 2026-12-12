@@ -23,6 +23,7 @@ type RouterDeps struct {
 	TestJobs         *handlers.TestJobHandler
 	TestResults      *handlers.TestResultHandler
 	TestSchedules    *handlers.TestScheduleHandler
+	TestTemplates    *handlers.TestTemplateHandler
 	Authenticator    middleware.TokenAuthenticator
 }
 
@@ -132,6 +133,14 @@ func NewRouterWithDeps(deps RouterDeps, cfg config.Config, logger *log.Logger) h
 		mux.Handle("POST /api/schedules/{id}/pause", requireAuth(runScope(http.HandlerFunc(deps.TestSchedules.Pause))))
 		mux.Handle("POST /api/schedules/{id}/resume", requireAuth(runScope(http.HandlerFunc(deps.TestSchedules.Resume))))
 		mux.Handle("GET /api/schedules/{id}/history", requireAuth(readScope(http.HandlerFunc(deps.TestSchedules.History))))
+	}
+	if deps.TestTemplates != nil {
+		mux.Handle("GET /api/templates", requireAuth(readScope(http.HandlerFunc(deps.TestTemplates.List))))
+		mux.Handle("GET /api/templates/{id}", requireAuth(readScope(http.HandlerFunc(deps.TestTemplates.Get))))
+		mux.Handle("POST /api/templates", requireAuth(runScope(http.HandlerFunc(deps.TestTemplates.Create))))
+		mux.Handle("PUT /api/templates/{id}", requireAuth(runScope(http.HandlerFunc(deps.TestTemplates.Update))))
+		mux.Handle("DELETE /api/templates/{id}", requireAuth(runScope(http.HandlerFunc(deps.TestTemplates.Delete))))
+		mux.Handle("POST /api/templates/{id}/use", requireAuth(runScope(http.HandlerFunc(deps.TestTemplates.Use))))
 	}
 
 	return middleware.Chain(

@@ -9,6 +9,7 @@ import {
   Menu,
   Play,
   CalendarClock,
+  LibraryBig,
   Webhook,
   X,
 } from "lucide-react";
@@ -23,6 +24,7 @@ const navItems = [
   { to: "/test-configs/new", label: "Test Config", icon: Play, end: false },
   { to: "/tests", label: "Test History", icon: History, end: true },
   { to: "/schedules", label: "Scheduled Tests", icon: CalendarClock, end: false },
+  { to: "/templates", label: "Template Library", icon: LibraryBig, end: false },
   { to: "/tests/compare", label: "Compare Runs", icon: ArrowLeftRight, end: false },
 ];
 

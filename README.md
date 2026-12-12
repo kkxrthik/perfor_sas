@@ -104,3 +104,5 @@ See [GitHub Actions CI integration](docs/github-actions.md) for creating a scope
 ## Scheduled performance tests
 
 PerTaaS supports one-time, daily, weekly and monthly test schedules in a selected timezone. See [Scheduled testing](docs/scheduled-testing.md) for setup, API endpoints, limits, daylight-saving behavior and the downtime catch-up policy.
+
+Reusable test templates are available in the dashboard's **Template Library**. See [Reusable test templates](docs/test-templates.md) for built-in profiles, safe reuse, ownership, and API details.

@@ -15,6 +15,7 @@ import { TestExecutionPage } from "./pages/TestExecutionPage";
 import { TestHistoryPage } from "./pages/TestHistoryPage";
 import { TestResultsPage } from "./pages/TestResultsPage";
 import { ScheduledTestsPage } from "./pages/ScheduledTestsPage";
+import { TemplateLibraryPage } from "./pages/TemplateLibraryPage";
 
 function ProtectedRoute({ children }: { children: ReactNode }) {
   const { isAuthenticated, loading } = useAuth();
@@ -125,6 +126,7 @@ export function AppRoutes() {
         }
       />
       <Route path="/schedules" element={<ProtectedRoute><ScheduledTestsPage /></ProtectedRoute>} />
+      <Route path="/templates" element={<ProtectedRoute><TemplateLibraryPage /></ProtectedRoute>} />
       <Route
         path="/tests/compare"
         element={

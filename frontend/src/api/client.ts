@@ -19,6 +19,8 @@ import type {
 export type TestSchedule = { id:string; test_config_id:string; test_config_name?:string; schedule_type:"ONCE"|"DAILY"|"WEEKLY"|"MONTHLY"; start_at:string; local_time:string; time_zone:string; weekdays?:number[]; end_date?:string; next_execution_at?:string; last_execution_at?:string; status:"ENABLED"|"PAUSED"|"COMPLETED"|"DELETED" };
 export type ScheduleInput = Pick<TestSchedule,"test_config_id"|"schedule_type"|"time_zone"> & {start_at:string;weekdays?:number[];end_date?:string};
 export type ScheduleExecution = {id:string;schedule_id:string;job_id?:string;scheduled_for:string;actual_execution_at:string;status:string;failure_reason?:string};
+export type TestTemplate = {id:string;owner_id?:string;source_config_id?:string;name:string;description:string;category:string;configuration:TestConfigInput;visibility:"PLATFORM"|"PRIVATE";version:number;created_at:string;updated_at:string};
+export type TestTemplateInput = {name:string;description:string;category:string;test_config_id:string};
 
 const TOKEN_STORAGE_KEY = "pertaas_auth_token";
 const DEFAULT_API_BASE_URL = "http://localhost:8080";
@@ -274,4 +276,11 @@ export const api = {
   pauseSchedule(id:string):Promise<{status:string}>{return request(`/api/schedules/${encodeURIComponent(id)}/pause`,{method:"POST"});},
   resumeSchedule(id:string):Promise<{status:string}>{return request(`/api/schedules/${encodeURIComponent(id)}/resume`,{method:"POST"});},
   scheduleHistory(id:string):Promise<{executions:ScheduleExecution[]}>{return request(`/api/schedules/${encodeURIComponent(id)}/history`);},
+
+  listTemplates(filters:{category?:string;type?:"built_in"|"custom"}={}):Promise<{templates:TestTemplate[]}>{const params=new URLSearchParams();if(filters.category)params.set("category",filters.category);if(filters.type)params.set("type",filters.type);const query=params.toString();return request(`/api/templates${query?`?${query}`:""}`);},
+  getTemplate(id:string):Promise<{template:TestTemplate}>{return request(`/api/templates/${encodeURIComponent(id)}`);},
+  useTemplate(id:string):Promise<{configuration:TestConfigInput}>{return request(`/api/templates/${encodeURIComponent(id)}/use`,{method:"POST"});},
+  createTemplate(payload:TestTemplateInput):Promise<{template:TestTemplate}>{return request("/api/templates",{method:"POST",body:JSON.stringify(payload)});},
+  updateTemplate(id:string,payload:TestTemplateInput):Promise<{template:TestTemplate}>{return request(`/api/templates/${encodeURIComponent(id)}`,{method:"PUT",body:JSON.stringify(payload)});},
+  deleteTemplate(id:string):Promise<{status:string}>{return request(`/api/templates/${encodeURIComponent(id)}`,{method:"DELETE"});},
 };

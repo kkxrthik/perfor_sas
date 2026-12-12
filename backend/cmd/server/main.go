@@ -44,6 +44,7 @@ func main() {
 	var testResultRepo repository.TestResultRepository
 	var apiTokenRepo repository.APITokenRepository
 	var testScheduleRepo repository.TestScheduleRepository
+	var testTemplateRepo repository.TestTemplateRepository
 	db, err := database.OpenPool(cfg.DB)
 	if err != nil {
 		logger.Printf("warning: PostgreSQL pool not initialized (%v); /health/ready will report unavailable", err)
@@ -61,6 +62,7 @@ func main() {
 		testResultRepo = repository.NewPostgresTestResultRepository(db.SQL())
 		apiTokenRepo = repository.NewPostgresAPITokenRepository(db.SQL())
 		testScheduleRepo = repository.NewPostgresTestScheduleRepository(db.SQL())
+		testTemplateRepo = repository.NewPostgresTestTemplateRepository(db.SQL())
 
 		if pingErr := db.Ping(context.Background()); pingErr != nil {
 			logger.Printf("warning: initial PostgreSQL ping failed (%v); /health/ready will retry on requests", pingErr)
@@ -98,6 +100,8 @@ func main() {
 	testResultHandler := handlers.NewTestResultHandler(testResultSvc)
 	scheduleSvc := service.NewTestScheduleService(testScheduleRepo, testConfigSvc, testJobSvc)
 	scheduleHandler := handlers.NewTestScheduleHandler(scheduleSvc)
+	templateSvc := service.NewTestTemplateService(testTemplateRepo, testConfigSvc)
+	templateHandler := handlers.NewTestTemplateHandler(templateSvc)
 
 	var queueReader metrics.JobQueueCountReader
 	if qr, ok := testJobRepo.(metrics.JobQueueCountReader); ok {
@@ -151,6 +155,7 @@ func main() {
 		TestJobs:         testJobHandler,
 		TestResults:      testResultHandler,
 		TestSchedules:    scheduleHandler,
+		TestTemplates:    templateHandler,
 		Authenticator:    authenticator,
 	}, cfg, logger)
 

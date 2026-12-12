@@ -28,7 +28,9 @@ const BODY_METHODS = new Set<HttpMethod>(["POST", "PUT", "PATCH"]);
 export function TestConfigPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const prefillEndpoint = (location.state as { endpoint?: Endpoint } | null)?.endpoint;
+  const routeState = location.state as { endpoint?: Endpoint; template?: TestConfigInput } | null;
+  const prefillEndpoint = routeState?.endpoint;
+  const prefillTemplate = routeState?.template;
 
   const [name, setName] = useState("");
   const [endpointId, setEndpointId] = useState(prefillEndpoint?.id ?? "");
@@ -73,6 +75,19 @@ export function TestConfigPage() {
   useEffect(() => {
     void loadSavedConfigs();
   }, [loadSavedConfigs]);
+
+  useEffect(() => {
+    if (!prefillTemplate) return;
+    setName(prefillTemplate.name ?? ""); setUrl(prefillTemplate.url ?? ""); setMethod((prefillTemplate.method || "GET") as HttpMethod);
+    setVirtualUsers(prefillTemplate.virtual_users || 10); setDurationSeconds(prefillTemplate.duration_seconds || 30); setTimeoutSeconds(prefillTemplate.timeout_seconds || 10);
+    setHeaders(Object.entries(prefillTemplate.headers ?? {}).map(([key,value],i)=>({id:Date.now()+i,key,value:value==="********"?"":value})));
+    setAuthType((prefillTemplate.auth?.type || "none") as AuthType); setBody(prefillTemplate.body ?? "");
+    setP95ThresholdMs(prefillTemplate.thresholds?.p95_latency_ms !== undefined?String(prefillTemplate.thresholds.p95_latency_ms):"");
+    setP99ThresholdMs(prefillTemplate.thresholds?.p99_latency_ms !== undefined?String(prefillTemplate.thresholds.p99_latency_ms):"");
+    setMaxErrorRatePct(prefillTemplate.thresholds?.max_error_rate !== undefined?String(prefillTemplate.thresholds.max_error_rate):"");
+    setMinRpsThreshold(prefillTemplate.thresholds?.min_requests_per_second !== undefined?String(prefillTemplate.thresholds.min_requests_per_second):"");
+    setStatusMessage("Template defaults loaded. Enter your target URL and any authentication credentials, then preview the configuration.");
+  }, [prefillTemplate]);
 
   const addHeaderRow = () => {
     setHeaders((prev) => [...prev, { id: Date.now() + Math.random(), key: "", value: "" }]);
@@ -719,6 +734,7 @@ export function TestConfigPage() {
                         >
                           Load
                         </button>
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={()=>navigate("/templates",{state:{sourceConfigId:cfg.id,sourceName:cfg.name}})}>Save as Template</button>
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm text-danger"
