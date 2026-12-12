@@ -41,6 +41,42 @@ func (s *TestJobService) SetExecutionHooks(hooks JobExecutionHooks) {
 	s.hooks = hooks
 }
 
+// NotifyQueued wakes the worker after an externally coordinated queue transaction commits.
+func (s *TestJobService) NotifyQueued() {
+	if s.hooks != nil {
+		s.hooks.NotifyQueued()
+	}
+}
+
+// SubmitSavedTest creates a job from an owned saved configuration, restoring encrypted
+// credentials only in memory and revalidating the target through the normal submission path.
+func (s *TestJobService) SubmitSavedTest(ctx context.Context, userID, configID string) (models.TestJob, error) {
+	return s.SubmitSavedTestWithID(ctx, userID, configID, "")
+}
+
+// SubmitSavedTestWithID supports idempotent scheduler retries using a stable internal job ID.
+func (s *TestJobService) SubmitSavedTestWithID(ctx context.Context, userID, configID, jobID string) (models.TestJob, error) {
+	cfg, err := s.configService.Get(ctx, userID, configID)
+	if err != nil {
+		return models.TestJob{}, err
+	}
+	secrets, err := s.configService.DecryptRawSecrets(cfg.EncryptedSecrets)
+	if err != nil {
+		return models.TestJob{}, err
+	}
+	headers := map[string]string{}
+	for k, v := range cfg.Headers {
+		if v != "********" {
+			headers[k] = v
+		}
+	}
+	for k, v := range secrets.SensitiveHeaders {
+		headers[k] = v
+	}
+	auth := secrets.Auth
+	return s.SubmitTest(ctx, userID, models.SubmitTestRequest{JobID: jobID, Name: cfg.Name, URL: cfg.URL, Method: cfg.Method, VirtualUsers: cfg.VirtualUsers, DurationSeconds: cfg.DurationSeconds, TimeoutSeconds: cfg.TimeoutSeconds, Headers: headers, Auth: &auth, Body: cfg.Body, Thresholds: cfg.Thresholds})
+}
+
 // NewTestJobService constructs a TestJobService.
 func NewTestJobService(
 	jobRepo repository.TestJobRepository,
@@ -127,8 +163,14 @@ func (s *TestJobService) SubmitTest(ctx context.Context, userID string, req mode
 		return models.TestJob{}, err
 	}
 
+	jobID := strings.TrimSpace(req.JobID)
+	if jobID == "" {
+		jobID = uuid.NewString()
+	} else if _, err := uuid.Parse(jobID); err != nil {
+		return models.TestJob{}, &ValidationError{Message: "invalid internal job id"}
+	}
 	job := models.TestJob{
-		ID:         uuid.NewString(),
+		ID:         jobID,
 		UserID:     userID,
 		EndpointID: endpointIDPtr,
 		Configuration: models.TestJobConfigSnapshot{

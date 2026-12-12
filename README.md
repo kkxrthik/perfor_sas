@@ -100,3 +100,7 @@ go build ./...
 # GitHub Actions CI
 
 See [GitHub Actions CI integration](docs/github-actions.md) for creating a scoped CI token, configuring GitHub Secrets, and using the sample workflow in `docs/examples/github-actions/pertaas.yml`.
+
+## Scheduled performance tests
+
+PerTaaS supports one-time, daily, weekly and monthly test schedules in a selected timezone. See [Scheduled testing](docs/scheduled-testing.md) for setup, API endpoints, limits, daylight-saving behavior and the downtime catch-up policy.

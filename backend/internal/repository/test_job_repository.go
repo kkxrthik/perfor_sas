@@ -57,6 +57,12 @@ func NewPostgresTestJobRepository(db *sql.DB) *PostgresTestJobRepository {
 
 // Enqueue atomically verifies the user's active job quota and inserts a new QUEUED job.
 func (r *PostgresTestJobRepository) Enqueue(ctx context.Context, job models.TestJob, maxActivePerUser int) (models.TestJob, error) {
+	if existing, err := r.GetByID(ctx, job.ID); err == nil {
+		if existing.UserID == job.UserID {
+			return existing, nil
+		}
+		return models.TestJob{}, ErrJobForbidden
+	}
 	cfgBytes, err := json.Marshal(job.Configuration)
 	if err != nil {
 		return models.TestJob{}, fmt.Errorf("encode job configuration: %w", err)
@@ -106,6 +112,11 @@ func (r *PostgresTestJobRepository) Enqueue(ctx context.Context, job models.Test
 		job.ErrorMessage,
 	))
 	if err != nil {
+		// Scheduler retries use a stable job ID. If the first attempt committed before
+		// its history write, return that owned job instead of creating another run.
+		if existing, getErr := r.GetByID(ctx, job.ID); getErr == nil && existing.UserID == job.UserID {
+			return existing, nil
+		}
 		return models.TestJob{}, fmt.Errorf("insert test job: %w", err)
 	}
 

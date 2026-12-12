@@ -8,6 +8,7 @@ import {
   LogOut,
   Menu,
   Play,
+  CalendarClock,
   Webhook,
   X,
 } from "lucide-react";
@@ -21,6 +22,7 @@ const navItems = [
   { to: "/endpoints", label: "API Endpoints", icon: Webhook, end: false },
   { to: "/test-configs/new", label: "Test Config", icon: Play, end: false },
   { to: "/tests", label: "Test History", icon: History, end: true },
+  { to: "/schedules", label: "Scheduled Tests", icon: CalendarClock, end: false },
   { to: "/tests/compare", label: "Compare Runs", icon: ArrowLeftRight, end: false },
 ];
 

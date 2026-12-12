@@ -16,6 +16,10 @@ import type {
   User,
 } from "../types/api";
 
+export type TestSchedule = { id:string; test_config_id:string; test_config_name?:string; schedule_type:"ONCE"|"DAILY"|"WEEKLY"|"MONTHLY"; start_at:string; local_time:string; time_zone:string; weekdays?:number[]; end_date?:string; next_execution_at?:string; last_execution_at?:string; status:"ENABLED"|"PAUSED"|"COMPLETED"|"DELETED" };
+export type ScheduleInput = Pick<TestSchedule,"test_config_id"|"schedule_type"|"time_zone"> & {start_at:string;weekdays?:number[];end_date?:string};
+export type ScheduleExecution = {id:string;schedule_id:string;job_id?:string;scheduled_for:string;actual_execution_at:string;status:string;failure_reason?:string};
+
 const TOKEN_STORAGE_KEY = "pertaas_auth_token";
 const DEFAULT_API_BASE_URL = "http://localhost:8080";
 
@@ -262,4 +266,12 @@ export const api = {
     });
     return request<TestComparisonResponse>(`/api/tests/compare?${params.toString()}`);
   },
+
+  listSchedules(): Promise<{schedules:TestSchedule[]}>{return request("/api/schedules");},
+  createSchedule(payload:ScheduleInput):Promise<{schedule:TestSchedule}>{return request("/api/schedules",{method:"POST",body:JSON.stringify(payload)});},
+  updateSchedule(id:string,payload:ScheduleInput):Promise<{schedule:TestSchedule}>{return request(`/api/schedules/${encodeURIComponent(id)}`,{method:"PUT",body:JSON.stringify(payload)});},
+  deleteSchedule(id:string):Promise<{status:string}>{return request(`/api/schedules/${encodeURIComponent(id)}`,{method:"DELETE"});},
+  pauseSchedule(id:string):Promise<{status:string}>{return request(`/api/schedules/${encodeURIComponent(id)}/pause`,{method:"POST"});},
+  resumeSchedule(id:string):Promise<{status:string}>{return request(`/api/schedules/${encodeURIComponent(id)}/resume`,{method:"POST"});},
+  scheduleHistory(id:string):Promise<{executions:ScheduleExecution[]}>{return request(`/api/schedules/${encodeURIComponent(id)}/history`);},
 };

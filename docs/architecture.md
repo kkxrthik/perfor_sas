@@ -23,3 +23,6 @@ PerTaaS (Performance Testing as a Service) provides a web control plane and dist
 
 5. **Infrastructure (`infrastructure/`)**
    - Houses Docker images and Kubernetes manifests for deploying the control plane and scaling ephemeral k6 runner pods.
+
+6. **Scheduled execution**
+   - PostgreSQL stores recurrence, next-run state, and execution history. A polling scheduler claims due rows with database locking and submits them through the existing test-job queue; the existing worker runs k6 locally, in Docker, or in Kubernetes. See [scheduled testing](scheduled-testing.md) for recurrence and recovery semantics.

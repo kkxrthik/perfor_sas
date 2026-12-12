@@ -52,6 +52,7 @@ type TestJobConfigSnapshot struct {
 
 // SubmitTestRequest accepts inline test configuration parameters and optional endpoint reference.
 type SubmitTestRequest struct {
+	JobID           string                 `json:"-"`
 	EndpointID      string                 `json:"endpoint_id,omitempty"`
 	Name            string                 `json:"name,omitempty"`
 	URL             string                 `json:"url"`

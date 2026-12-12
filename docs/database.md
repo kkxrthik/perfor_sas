@@ -1,0 +1,7 @@
+# Database schema notes
+
+PostgreSQL migrations are embedded from `backend/migrations` and applied by `go run ./cmd/migrate` from `backend/`.
+
+Migration 11 (`create_test_schedules`) adds `test_schedules` with an owner and saved configuration foreign key, recurrence type, start instant, intended wall-clock time, IANA timezone, ISO weekdays, optional local end date, claimed lease, next and previous execution times, and lifecycle status. The partial due index serves enabled schedules, while the user index supports owned list views.
+
+`test_schedule_executions` records the intended instant, actual attempt time, generated `test_jobs` identifier when queueing succeeds, status, and a safe failure reason. A unique `(schedule_id, scheduled_for)` constraint prevents duplicate history entries. Scheduler claims use `FOR UPDATE SKIP LOCKED` and a PostgreSQL advisory lock so multiple server instances coordinate. The down migration drops execution history before schedules.

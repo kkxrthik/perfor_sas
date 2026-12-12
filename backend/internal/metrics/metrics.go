@@ -42,6 +42,7 @@ type Collector struct {
 	workerMemoryBytes     *prometheus.GaugeVec
 	workerCPUSecondsTotal *prometheus.CounterVec
 	workerPeakMemoryBytes *prometheus.HistogramVec
+	scheduleRuns          *prometheus.CounterVec
 
 	queueReaderMu sync.RWMutex
 	queueReader   JobQueueCountReader
@@ -160,6 +161,7 @@ func NewCollector(queueReader JobQueueCountReader) *Collector {
 			},
 			[]string{"execution_mode"},
 		),
+		scheduleRuns:    prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "pertaas", Name: "scheduled_test_attempts_total", Help: "Scheduled test attempts submitted to the existing job queue, by result."}, []string{"result"}),
 		queueReader:     queueReader,
 		activeWorkerRes: make(map[string]map[string]workerResourceSample),
 	}
@@ -179,6 +181,7 @@ func NewCollector(queueReader JobQueueCountReader) *Collector {
 		c.workerMemoryBytes,
 		c.workerCPUSecondsTotal,
 		c.workerPeakMemoryBytes,
+		c.scheduleRuns,
 		&queueStatsCollector{parent: c},
 	)
 
@@ -202,6 +205,14 @@ func NewCollector(queueReader JobQueueCountReader) *Collector {
 		EnableOpenMetrics: true,
 	})
 	return c
+}
+
+// RecordScheduledTestAttempt records safe, low-cardinality scheduler outcomes.
+func (c *Collector) RecordScheduledTestAttempt(result string) {
+	if result != "queued" && result != "failed" {
+		result = "failed"
+	}
+	c.scheduleRuns.WithLabelValues(result).Inc()
 }
 
 // SetQueueReader sets or replaces the PostgreSQL queue counter used on scrapes.

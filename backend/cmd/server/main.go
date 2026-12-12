@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/kkxrthik/perfor_sas/backend/internal/config"
 	"github.com/kkxrthik/perfor_sas/backend/internal/database"
@@ -42,6 +43,7 @@ func main() {
 	var testJobRepo repository.TestJobRepository
 	var testResultRepo repository.TestResultRepository
 	var apiTokenRepo repository.APITokenRepository
+	var testScheduleRepo repository.TestScheduleRepository
 	db, err := database.OpenPool(cfg.DB)
 	if err != nil {
 		logger.Printf("warning: PostgreSQL pool not initialized (%v); /health/ready will report unavailable", err)
@@ -58,6 +60,7 @@ func main() {
 		testJobRepo = repository.NewPostgresTestJobRepository(db.SQL())
 		testResultRepo = repository.NewPostgresTestResultRepository(db.SQL())
 		apiTokenRepo = repository.NewPostgresAPITokenRepository(db.SQL())
+		testScheduleRepo = repository.NewPostgresTestScheduleRepository(db.SQL())
 
 		if pingErr := db.Ping(context.Background()); pingErr != nil {
 			logger.Printf("warning: initial PostgreSQL ping failed (%v); /health/ready will retry on requests", pingErr)
@@ -93,12 +96,15 @@ func main() {
 
 	testResultSvc := service.NewTestResultService(testJobRepo, testResultRepo)
 	testResultHandler := handlers.NewTestResultHandler(testResultSvc)
+	scheduleSvc := service.NewTestScheduleService(testScheduleRepo, testConfigSvc, testJobSvc)
+	scheduleHandler := handlers.NewTestScheduleHandler(scheduleSvc)
 
 	var queueReader metrics.JobQueueCountReader
 	if qr, ok := testJobRepo.(metrics.JobQueueCountReader); ok {
 		queueReader = qr
 	}
 	metricsCollector := metrics.NewCollector(queueReader)
+	scheduleSvc.SetMetrics(metricsCollector)
 
 	var execWorker *worker.Worker
 	if testJobRepo != nil && cfg.K6.WorkerEnabled {
@@ -144,6 +150,7 @@ func main() {
 		TestConfigs:      testConfigHandler,
 		TestJobs:         testJobHandler,
 		TestResults:      testResultHandler,
+		TestSchedules:    scheduleHandler,
 		Authenticator:    authenticator,
 	}, cfg, logger)
 
@@ -165,6 +172,22 @@ func main() {
 		go func() {
 			defer workerWG.Done()
 			execWorker.Start(ctx)
+		}()
+	}
+	if testScheduleRepo != nil {
+		workerWG.Add(1)
+		go func() {
+			defer workerWG.Done()
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					scheduleSvc.RunDue(ctx)
+				}
+			}
 		}()
 	}
 

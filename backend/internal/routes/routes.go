@@ -22,6 +22,7 @@ type RouterDeps struct {
 	TestConfigs      *handlers.TestConfigHandler
 	TestJobs         *handlers.TestJobHandler
 	TestResults      *handlers.TestResultHandler
+	TestSchedules    *handlers.TestScheduleHandler
 	Authenticator    middleware.TokenAuthenticator
 }
 
@@ -121,6 +122,16 @@ func NewRouterWithDeps(deps RouterDeps, cfg config.Config, logger *log.Logger) h
 		mux.Handle("GET /api/tests/compare", requireAuth(readScope(http.HandlerFunc(deps.TestResults.Compare))))
 		mux.Handle("GET /api/tests/{id}/results", requireAuth(readScope(http.HandlerFunc(deps.TestResults.GetByJob))))
 		mux.Handle("GET /api/dashboard/summary", requireAuth(readScope(http.HandlerFunc(deps.TestResults.DashboardSummary))))
+	}
+	if deps.TestSchedules != nil {
+		mux.Handle("POST /api/schedules", requireAuth(runScope(http.HandlerFunc(deps.TestSchedules.Create))))
+		mux.Handle("GET /api/schedules", requireAuth(readScope(http.HandlerFunc(deps.TestSchedules.List))))
+		mux.Handle("GET /api/schedules/{id}", requireAuth(readScope(http.HandlerFunc(deps.TestSchedules.Get))))
+		mux.Handle("PUT /api/schedules/{id}", requireAuth(runScope(http.HandlerFunc(deps.TestSchedules.Update))))
+		mux.Handle("DELETE /api/schedules/{id}", requireAuth(runScope(http.HandlerFunc(deps.TestSchedules.Delete))))
+		mux.Handle("POST /api/schedules/{id}/pause", requireAuth(runScope(http.HandlerFunc(deps.TestSchedules.Pause))))
+		mux.Handle("POST /api/schedules/{id}/resume", requireAuth(runScope(http.HandlerFunc(deps.TestSchedules.Resume))))
+		mux.Handle("GET /api/schedules/{id}/history", requireAuth(readScope(http.HandlerFunc(deps.TestSchedules.History))))
 	}
 
 	return middleware.Chain(
